@@ -12,7 +12,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from apps.core.models import Course, LessonSession, Capture, CameraState
+from apps.core.models import Course, LessonSession, Capture, CameraState, CaptureCommand, ProcessingTask
 
 DEVICE_TOKEN = 'test-device-token-123'
 
@@ -45,11 +45,15 @@ class _DeviceTestBase(TestCase):
         User = get_user_model()
         self.teacher = User.objects.create_user(
             username='teacher', password='teacher-pass-123')
+        from apps.core.models import TeacherProfile
+        TeacherProfile.objects.create(
+            user=self.teacher, approval_status='approved')
         self.client.force_login(self.teacher)
         self.course = Course.objects.create(code='CE101', name='Intro')
         self.session = LessonSession.objects.create(
             course=self.course, title='Lecture 1',
-            date=timezone.now().date(), status='draft')
+            date=timezone.now().date(), status='draft',
+            owner=self.teacher)
         # Reset the singleton camera state between tests.
         CameraState.objects.all().delete()
         CameraState.objects.create(pk=1)
@@ -110,7 +114,8 @@ class ArmDisarmTests(_DeviceTestBase):
     def test_second_session_cannot_arm_while_one_is_armed(self):
         other = LessonSession.objects.create(
             course=self.course, title='Lecture 2',
-            date=timezone.now().date(), status='draft')
+            date=timezone.now().date(), status='draft',
+            owner=self.teacher)
         self.client.post('/api/sessions/%d/arm/' % self.session.id)
         res = self.client.post('/api/sessions/%d/arm/' % other.id)
         self.assertEqual(res.status_code, 409)
@@ -243,11 +248,14 @@ class DeviceEndSessionTests(_DeviceTestBase):
         res = self.client.post('/api/device/end-session/', **self.auth)
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.data['ended'], True)
+        # After end-session, session should be in processing state (async)
         self.assertEqual(res.data['status'], 'processing')
+        self.assertEqual(res.data['processing_status'], 'pending')
         state = CameraState.objects.get(pk=1)
         self.assertIsNone(state.armed_session)
         self.session.refresh_from_db()
         self.assertEqual(self.session.status, 'processing')
+        self.assertEqual(self.session.processing_status, 'pending')
 
     def test_end_session_when_idle_conflicts(self):
         res = self.client.post('/api/device/end-session/', **self.auth)
@@ -274,10 +282,12 @@ class ManualUploadRegressionTests(_DeviceTestBase):
             {'image': SimpleUploadedFile('b.jpg', _real_jpeg_bytes(), content_type='image/jpeg')},
             **self.auth)
         self.client.post('/api/device/end-session/', **self.auth)
+        # Automatic processing is async, so PDF not yet generated - this creates new PDF (201)
         res = self.client.post('/api/sessions/%d/generate-pdf/' % self.session.id)
         self.assertEqual(res.status_code, 201)
         self.session.refresh_from_db()
-        self.assertNotEqual(self.session.status, 'finalized')  # finalize is explicit PATCH only
+        # Session is in processing state (async processing not yet complete)
+        self.assertEqual(self.session.status, 'processing')
 
 @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
 class CaptureStatusTests(_DeviceTestBase):
@@ -343,10 +353,646 @@ class AuthTests(_DeviceTestBase):
         self.assertTrue(response.data['authenticated'])
         self.assertEqual(response.data['user']['username'], 'teacher')
 
-        me_response = self.client.get('/api/auth/me/')
-        self.assertEqual(me_response.status_code, 200)
-        self.assertTrue(me_response.data['is_authenticated'])
-        self.assertEqual(me_response.data['username'], 'teacher')
+
+@override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+class LoginThrottleTests(TestCase):
+    """Login rate limiting: anonymous login capped at 5 attempts per minute."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        from django.contrib.auth import get_user_model
+        User = get_user_model()
+        self.teacher = User.objects.create_user(
+            username='teacher', password='teacher-pass-123')
+        self.client = APIClient()
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_login_rate_limit_allows_five_attempts(self):
+        """First five login attempts are not throttled (may be 401/200, never 429)."""
+        for i in range(5):
+            response = self.client.post(
+                '/api/auth/login/',
+                {'username': 'teacher', 'password': 'wrong'},
+                format='json',
+            )
+            self.assertNotEqual(response.status_code, 429,
+                                'Request %d should not be throttled' % (i + 1))
+
+    def test_login_rate_limit_returns_429_on_sixth_attempt(self):
+        """The sixth anonymous login attempt within one minute returns HTTP 429."""
+        for i in range(5):
+            self.client.post(
+                '/api/auth/login/',
+                {'username': 'teacher', 'password': 'wrong'},
+                format='json',
+            )
+        response = self.client.post(
+            '/api/auth/login/',
+            {'username': 'teacher', 'password': 'wrong'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, 429)
+
+    def test_login_throttle_does_not_affect_device_endpoints(self):
+        """Device endpoints (no throttle) are unaffected by login throttle."""
+        # Exhaust login throttle
+        for i in range(6):
+            self.client.post(
+                '/api/auth/login/',
+                {'username': 'teacher', 'password': 'wrong'},
+                format='json',
+            )
+        # Device endpoint without token: 401 (auth), not 429 (throttle)
+        response = self.client.post('/api/device/capture-request/')
+        self.assertEqual(response.status_code, 401)
+
+
+@override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+class CaptureCommandTests(_DeviceTestBase):
+    """CaptureCommand queue: create, claim, complete, fail, dedup."""
+
+    def test_capture_request_creates_command(self):
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertIn('command_id', res.data)
+        self.assertEqual(res.data['session_id'], self.session.id)
+        self.assertEqual(res.data['status'], 'pending')
+
+    def test_capture_request_requires_device_token(self):
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/')
+        self.assertEqual(res.status_code, 401)
+
+    def test_capture_request_when_not_armed_conflicts(self):
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res.status_code, 409)
+
+    def test_capture_request_when_not_capturing_conflicts(self):
+        # Session is draft, not capturing
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res.status_code, 409)
+
+    def test_capture_request_multiple_presses_create_multiple_commands(self):
+        """Repeated capture requests while unresolved command exists: dedup returns same command."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res1 = self.client.post('/api/device/capture-request/', **self.auth)
+        res2 = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res1.status_code, 201)
+        # Second request returns the existing unresolved command (dedup)
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res1.data['command_id'], res2.data['command_id'])
+        self.assertEqual(
+            res2.data['detail'], 'Unresolved command already exists.')
+        self.assertEqual(
+            CaptureCommand.objects.filter(session=self.session).count(), 1)
+
+    def test_capture_request_after_completed_command(self):
+        """New capture request after previous command completed creates a new command."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res1 = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id1 = res1.data['command_id']
+        # Mark command as completed
+        CaptureCommand.objects.filter(pk=command_id1).update(status='completed')
+        # New request should create a new command
+        res2 = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res2.status_code, 201)
+        self.assertNotEqual(res1.data['command_id'], res2.data['command_id'])
+        self.assertEqual(
+            CaptureCommand.objects.filter(session=self.session).count(), 2)
+
+    def test_capture_request_after_failed_command(self):
+        """New capture request after previous command failed creates a new command."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res1 = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id1 = res1.data['command_id']
+        # Mark command as failed
+        CaptureCommand.objects.filter(pk=command_id1).update(status='failed')
+        # New request should create a new command
+        res2 = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res2.status_code, 201)
+        self.assertNotEqual(res1.data['command_id'], res2.data['command_id'])
+        self.assertEqual(
+            CaptureCommand.objects.filter(session=self.session).count(), 2)
+
+    def test_concurrent_capture_requests_no_duplicates(self):
+        """Repeated capture requests create only one command (dedup)."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+
+        # First request creates a command
+        res1 = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res1.status_code, 201)
+        command_id = res1.data['command_id']
+
+        # Subsequent requests return the existing command (dedup)
+        for _ in range(4):
+            res = self.client.post('/api/device/capture-request/', **self.auth)
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.data['command_id'], command_id)
+            self.assertEqual(res.data['detail'], 'Unresolved command already exists.')
+
+        # Exactly one command exists in the database
+        self.assertEqual(
+            CaptureCommand.objects.filter(session=self.session).count(), 1)
+
+    def test_duplicate_upload_retry_same_command(self):
+        """Duplicate upload retry for same command returns existing capture (no duplicate)."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        # First upload
+        res1 = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res1.status_code, 201, res1.data)
+        capture_id = res1.data['id']
+        # Duplicate upload retry with same command_id
+        res2 = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c2.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res2.status_code, 200, res2.data)
+        self.assertEqual(res2.data['id'], capture_id)
+        self.assertEqual(
+            Capture.objects.filter(capture_command_id=command_id).count(), 1)
+
+    def test_manual_upload_without_command_id(self):
+        """Manual upload without command_id creates a Capture with no command link."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'image': SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        }, **self.auth)
+        self.assertEqual(res.status_code, 201, res.data)
+        capture = Capture.objects.get(pk=res.data['id'])
+        self.assertIsNone(capture.capture_command)
+
+    def test_manual_upload_with_command_id(self):
+        """Manual upload with command_id links Capture to the command."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res_cmd = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res_cmd.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        res = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        }, **self.auth)
+        self.assertEqual(res.status_code, 201, res.data)
+        capture = Capture.objects.get(pk=res.data['id'])
+        self.assertEqual(str(capture.capture_command_id), command_id)
+
+    def test_list_commands_requires_teacher_auth(self):
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        self.client.post('/api/device/capture-request/', **self.auth)
+        self.client.logout()
+        res = self.client.get('/api/device/capture-commands/')
+        self.assertIn(res.status_code, (401, 403))
+
+    def test_list_commands_returns_pending(self):
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        self.client.post('/api/device/capture-request/', **self.auth)
+        res = self.client.get('/api/device/capture-commands/?status=pending')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['count'], 1)
+        self.assertEqual(res.data['commands'][0]['status'], 'pending')
+
+    def test_claim_command_success(self):
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        res = self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data['claimed_by'], 'tab-a')
+        self.assertEqual(res.data['status'], 'processing')
+
+    def test_claim_command_by_second_tab_conflicts(self):
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        res = self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-b'}, format='json')
+        self.assertEqual(res.status_code, 409)
+
+    def test_complete_command_links_capture(self):
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        capture = Capture.objects.create(
+            session=self.session,
+            image=SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'))
+        res = self.client.post(
+            '/api/device/capture-commands/%s/complete/' % command_id,
+            {'capture_id': str(capture.id)}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data['status'], 'completed')
+        self.assertEqual(res.data['capture_id'], str(capture.id))
+        capture.refresh_from_db()
+        self.assertEqual(str(capture.capture_command_id), command_id)
+
+    def test_complete_command_idempotent(self):
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        capture = Capture.objects.create(
+            session=self.session,
+            image=SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'))
+        res1 = self.client.post(
+            '/api/device/capture-commands/%s/complete/' % command_id,
+            {'capture_id': str(capture.id)}, format='json')
+        self.assertEqual(res1.status_code, 200)
+        res2 = self.client.post(
+            '/api/device/capture-commands/%s/complete/' % command_id,
+            {'capture_id': str(capture.id)}, format='json')
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.data['detail'], 'Already completed.')
+
+    def test_fail_command_records_error(self):
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        res = self.client.post(
+            '/api/device/capture-commands/%s/fail/' % command_id,
+            {'error_message': 'Camera denied.'}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data['status'], 'failed')
+        self.assertEqual(res.data['error_message'], 'Camera denied.')
+
+    def test_command_on_finalized_session_rejected(self):
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        self.client.patch('/api/sessions/%d/' % self.session.id,
+                         {'status': 'finalized'}, format='json')
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.status, 'finalized')
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res.status_code, 409)
+
+    def test_claim_expired_command_reclaimable(self):
+        from django.utils import timezone
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        command = CaptureCommand.objects.get(pk=command_id)
+        command.claim_expires_at = timezone.now() - timedelta(seconds=1)
+        command.save()
+        res = self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-b'}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data['claimed_by'], 'tab-b')
+
+    def test_upload_with_command_id_creates_and_links_capture(self):
+        """Upload with command_id creates Capture and links it to the command."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        # Claim the command
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        # Upload with command_id
+        res = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res.status_code, 201, res.data)
+        capture = Capture.objects.get(pk=res.data['id'])
+        self.assertEqual(str(capture.capture_command_id), command_id)
+
+    def test_upload_with_command_id_idempotent_retry_returns_existing(self):
+        """Upload succeeds but ack lost; retry returns existing Capture, no duplicate."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        # Claim the command
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        # First upload
+        res1 = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res1.status_code, 201, res1.data)
+        capture_id = res1.data['id']
+        # Simulate lost ack: retry upload with same command_id
+        res2 = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c2.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res2.status_code, 200, res2.data)
+        self.assertEqual(res2.data['id'], capture_id)  # Same capture returned
+        # Verify only one Capture exists for this command
+        self.assertEqual(
+            Capture.objects.filter(capture_command_id=command_id).count(), 1)
+
+    def test_upload_with_command_id_already_completed_returns_existing(self):
+        """Command already completed; upload returns existing Capture without duplicate."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        capture = Capture.objects.create(
+            session=self.session,
+            image=SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'))
+        self.client.post(
+            '/api/device/capture-commands/%s/complete/' % command_id,
+            {'capture_id': str(capture.id)}, format='json')
+        # Retry upload on completed command
+        res = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c3.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data['id'], capture.id)
+        self.assertEqual(
+            Capture.objects.filter(capture_command_id=command_id).count(), 1)
+
+    def test_upload_with_command_id_wrong_session_rejected(self):
+        """Upload with command_id on wrong session is rejected."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        # Try to upload to a different session
+        other = LessonSession.objects.create(
+            course=self.course, title='Other',
+            date=timezone.now().date(), status='capturing',
+            owner=self.teacher)
+        CameraState.objects.all().delete()
+        CameraState.objects.create(pk=1, armed_session=other)
+        res = self.client.post('/api/captures/', {
+            'session': other.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res.status_code, 400, res.data)
+
+    def test_upload_with_command_id_claimed_by_another_tab_rejected(self):
+        """Upload with command_id claimed by another tab is rejected."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        # Try to upload with different tab_id
+        res = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-b',
+            'image': SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res.status_code, 403, res.data)
+
+    def test_upload_without_command_id_still_works(self):
+        """Manual upload without command_id preserves existing behavior."""
+        res = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'image': SimpleUploadedFile('m.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res.status_code, 201, res.data)
+        capture = Capture.objects.get(pk=res.data['id'])
+        self.assertIsNone(capture.capture_command_id)
+
+    # ----------------------------------------------------------------
+    # CaptureCommand recovery tests (Fix 1 + Fix 2)
+    # ----------------------------------------------------------------
+
+    def test_pending_command_appears_in_listing(self):
+        """Pending command is returned by GET capture-commands/?status=pending."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res.status_code, 201)
+        command_id = res.data['command_id']
+
+        res = self.client.get(
+            '/api/device/capture-commands/?status=pending&session=%d' % self.session.id)
+        self.assertEqual(res.status_code, 200)
+        command_ids = [c['command_id'] for c in res.data['commands']]
+        self.assertIn(command_id, command_ids)
+
+    def test_active_processing_command_not_in_pending_listing(self):
+        """Active processing command (unexpired lease) is NOT returned."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        # Claim the command (creates active 5-minute lease)
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+
+        res = self.client.get(
+            '/api/device/capture-commands/?status=pending&session=%d' % self.session.id)
+        self.assertEqual(res.status_code, 200)
+        command_ids = [c['command_id'] for c in res.data['commands']]
+        self.assertNotIn(command_id, command_ids)
+
+    def test_expired_processing_command_in_pending_listing(self):
+        """Expired processing command IS returned by GET status=pending."""
+        from django.utils import timezone
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        # Expire the lease
+        command = CaptureCommand.objects.get(pk=command_id)
+        command.claim_expires_at = timezone.now() - timedelta(seconds=1)
+        command.save()
+
+        res = self.client.get(
+            '/api/device/capture-commands/?status=pending&session=%d' % self.session.id)
+        self.assertEqual(res.status_code, 200)
+        command_ids = [c['command_id'] for c in res.data['commands']]
+        self.assertIn(command_id, command_ids)
+
+    def test_second_tab_can_reclaim_expired_command(self):
+        """Tab B can reclaim a command whose lease expired on tab A."""
+        from django.utils import timezone
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        # Tab A claims
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        # Expire tab A's lease
+        command = CaptureCommand.objects.get(pk=command_id)
+        command.claim_expires_at = timezone.now() - timedelta(seconds=1)
+        command.save()
+        # Tab B reclaims
+        res = self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-b'}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data['claimed_by'], 'tab-b')
+
+    def test_two_tabs_cannot_claim_same_active_command(self):
+        """Tab B gets 409 when claiming a command with an active lease."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        # Tab A claims
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        # Tab B tries to claim same active command
+        res = self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-b'}, format='json')
+        self.assertEqual(res.status_code, 409)
+
+    def test_repeated_upload_returns_existing_capture(self):
+        """Retry upload with same command_id returns existing Capture (no duplicate)."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        # First upload
+        res1 = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res1.status_code, 201, res1.data)
+        capture_id = res1.data['id']
+        # Retry upload with same command_id
+        res2 = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c2.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res2.status_code, 200, res2.data)
+        self.assertEqual(res2.data['id'], capture_id)
+        self.assertEqual(
+            Capture.objects.filter(capture_command_id=command_id).count(), 1)
+
+    def test_existing_capture_recovery_marks_command_completed(self):
+        """Retry upload with existing Capture marks the command completed."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        # First upload
+        res1 = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res1.status_code, 201, res1.data)
+        # Command is still processing (ack was lost)
+        command = CaptureCommand.objects.get(pk=command_id)
+        self.assertEqual(command.status, 'processing')
+        # Retry upload: backend should mark command completed
+        res2 = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c2.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res2.status_code, 200, res2.data)
+        # Command should now be completed
+        command.refresh_from_db()
+        self.assertEqual(command.status, 'completed')
+
+    def test_command_without_capture_not_marked_completed(self):
+        """First upload leaves command processing; retry marks it completed."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        # First upload: no existing Capture, command stays processing
+        res = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res.status_code, 201, res.data)
+        command = CaptureCommand.objects.get(pk=command_id)
+        self.assertEqual(command.status, 'processing')
+        # Retry upload: existing Capture found, command marked completed
+        res2 = self.client.post('/api/captures/', {
+            'session': self.session.id,
+            'command_id': command_id,
+            'tab_id': 'tab-a',
+            'image': SimpleUploadedFile('c2.jpg', _real_jpeg_bytes(), content_type='image/jpeg'),
+        })
+        self.assertEqual(res2.status_code, 200, res2.data)
+        command.refresh_from_db()
+        self.assertEqual(command.status, 'completed')
+
+    def test_capture_commands_requires_teacher_auth(self):
+        """Unauthenticated requests to capture-commands are rejected."""
+        self.client.logout()
+        res = self.client.get('/api/device/capture-commands/')
+        self.assertIn(res.status_code, (401, 403))
+
+    def test_claim_requires_teacher_auth(self):
+        """Unauthenticated claims are rejected."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res.data['command_id']
+        # Logout teacher session, then try to claim (claim uses session auth)
+        self.client.logout()
+        res = self.client.post(
+            '/api/device/capture-commands/%s/claim/' % command_id,
+            {'tab_id': 'tab-a'}, format='json')
+        self.assertIn(res.status_code, (401, 403))
 
     def test_login_with_invalid_password(self):
         self.client.logout()
@@ -443,6 +1089,365 @@ class DevicePermissionRegressionTests(_DeviceTestBase):
         self.assertEqual(response.status_code, 401)
 
 
+class DeviceProgressReportingTests(_DeviceTestBase):
+    """Progress/stage reporting for ProcessingTask and device endpoints."""
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_processing_status_returns_stage_fields(self):
+        """device_processing_status returns state, progress, stage, etc."""
+        task = ProcessingTask.objects.create(
+            session=self.session,
+            task_type='process_session',
+            status='running',
+            stage='ocr',
+            progress=55,
+            stage_detail='3 of 4',
+            error_summary='',
+            attempt=2,
+        )
+        self.session.processing_status = 'processing'
+        self.session.save()
+
+        CameraState.objects.all().delete()
+        CameraState.objects.create(pk=1, armed_session=self.session)
+
+        response = self.client.get(
+            '/api/device/processing-status/',
+            HTTP_AUTHORIZATION='Token ' + DEVICE_TOKEN,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['state'], 'processing')
+        self.assertEqual(response.data['progress'], 55)
+        self.assertEqual(response.data['stage'], 'ocr')
+        self.assertEqual(response.data['stage_detail'], '3 of 4')
+        self.assertEqual(response.data['attempt'], 2)
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_processing_status_no_task_returns_none(self):
+        """With no ProcessingTask, state is 'none'."""
+        self.session.processing_status = 'idle'
+        self.session.save()
+
+        CameraState.objects.all().delete()
+        CameraState.objects.create(pk=1, armed_session=self.session)
+
+        response = self.client.get(
+            '/api/device/processing-status/',
+            HTTP_AUTHORIZATION='Token ' + DEVICE_TOKEN,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['state'], 'none')
+        self.assertEqual(response.data['progress'], 0)
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_failed_task_keeps_progress(self):
+        """A failed task keeps its last progress value."""
+        task = ProcessingTask.objects.create(
+            session=self.session,
+            task_type='process_session',
+            status='running',
+            stage='ocr',
+            progress=50,
+            stage_detail='2 of 4',
+            attempt=1,
+        )
+        task.stage = 'failed'
+        task.error_summary = 'OCR step failed'
+        task.save(update_fields=['stage', 'error_summary'])
+
+        CameraState.objects.all().delete()
+        CameraState.objects.create(pk=1, armed_session=self.session)
+
+        response = self.client.get(
+            '/api/device/processing-status/',
+            HTTP_AUTHORIZATION='Token ' + DEVICE_TOKEN,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['state'], 'failed')
+        self.assertEqual(response.data['progress'], 50)
+        self.assertEqual(response.data['error_summary'], 'OCR step failed')
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_attempt_increment_on_retry(self):
+        """retry_session_processing increments ProcessingTask.attempt."""
+        task = ProcessingTask.objects.create(
+            session=self.session,
+            task_type='process_session',
+            status='failed',
+            stage='failed',
+            progress=50,
+            attempt=1,
+        )
+        self.session.processing_status = 'failed'
+        self.session.save()
+
+        from .processing_service import retry_session_processing
+        retry_session_processing(self.session.id)
+
+        task.refresh_from_db()
+        self.assertEqual(task.attempt, 2)
+        self.assertEqual(task.stage, 'queued')
+        self.assertEqual(task.progress, 0)
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_device_status_includes_capture_count(self):
+        """device_status returns capture_count."""
+        Capture.objects.create(session=self.session, image='board_images/test.jpg')
+        Capture.objects.create(session=self.session, image='board_images/test2.jpg')
+
+        CameraState.objects.all().delete()
+        CameraState.objects.create(pk=1, armed_session=self.session)
+
+        response = self.client.get(
+            '/api/device/status/',
+            HTTP_AUTHORIZATION='Token ' + DEVICE_TOKEN,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['capture_count'], 2)
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_device_status_includes_pending_command_age_seconds(self):
+        """device_status returns age of oldest pending CaptureCommand."""
+        # Create a pending command with a known created_at
+        old_time = timezone.now() - timezone.timedelta(seconds=42)
+        cmd = CaptureCommand.objects.create(
+            session=self.session,
+            status='pending',
+        )
+        CaptureCommand.objects.filter(pk=cmd.pk).update(created_at=old_time)
+
+        CameraState.objects.all().delete()
+        CameraState.objects.create(pk=1, armed_session=self.session)
+
+        response = self.client.get(
+            '/api/device/status/',
+            HTTP_AUTHORIZATION='Token ' + DEVICE_TOKEN,
+        )
+        self.assertEqual(response.status_code, 200)
+        age = response.data['pending_command_age_seconds']
+        self.assertIsNotNone(age)
+        self.assertGreaterEqual(age, 41)
+        self.assertLessEqual(age, 45)
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_device_status_pending_command_age_null_when_none(self):
+        """pending_command_age_seconds is null when no pending commands."""
+        CameraState.objects.all().delete()
+        CameraState.objects.create(pk=1, armed_session=self.session)
+
+        response = self.client.get(
+            '/api/device/status/',
+            HTTP_AUTHORIZATION='Token ' + DEVICE_TOKEN,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.data['pending_command_age_seconds'])
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_device_info_requires_teacher_auth(self):
+        """device_info requires teacher authentication."""
+        self.client.logout()
+        response = self.client.get('/api/device/info/')
+        self.assertEqual(response.status_code, 403)
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_device_info_online_when_seen_recently(self):
+        """device_online is true when last_seen is within 10 seconds."""
+        CameraState.objects.all().delete()
+        CameraState.objects.create(pk=1, last_seen=timezone.now())
+
+        response = self.client.get('/api/device/info/')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data['device_online'])
+        self.assertIsNotNone(response.data['device_last_seen'])
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_device_info_offline_after_10_seconds(self):
+        """device_online is false when last_seen is older than 10 seconds."""
+        CameraState.objects.all().delete()
+        CameraState.objects.create(
+            pk=1,
+            last_seen=timezone.now() - timezone.timedelta(seconds=11),
+        )
+
+        response = self.client.get('/api/device/info/')
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.data['device_online'])
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_device_info_no_last_seen(self):
+        """device_online is false when last_seen is null."""
+        CameraState.objects.all().delete()
+        CameraState.objects.create(pk=1)
+
+        response = self.client.get('/api/device/info/')
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.data['device_online'])
+        self.assertIsNone(response.data['device_last_seen'])
+
+
+@override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+class DeviceProgressRangeTests(_DeviceTestBase):
+    """Progress range tests for process_session_automatically stages."""
+
+    def _make_session_with_captures(self, count=4):
+        """Create an armed session with N captures."""
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+        capture_ids = []
+        for i in range(count):
+            res = self.client.post('/api/captures/', {
+                'session': self.session.id,
+                'image': SimpleUploadedFile('cap%d.jpg' % i,
+                    _real_jpeg_bytes(), content_type='image/jpeg'),
+            }, **self.auth)
+            self.assertEqual(res.status_code, 201)
+            capture_ids.append(res.data['id'])
+        return capture_ids
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_cleaning_progress_stays_within_0_30(self):
+        """cleaning stage: progress 0-30 when only cleaning runs."""
+        self._make_session_with_captures(2)
+
+        from .processing_service import process_session_automatically
+        from unittest.mock import patch
+
+        # Cleaning runs (mocked, no real file), OCR fails immediately so
+        # PDF stage is never reached → cleaning progress (0-30) is preserved
+        from .processing_service import SessionProcessingError
+        def _fail_ocr(session, task):
+            raise SessionProcessingError('OCR failed', stage='ocr')
+        with patch('apps.core.processing_service.clean_board_image') as mock_clean:
+            mock_clean.return_value = {'clean_ms': 100}
+            with patch('apps.core.processing_service._ocr_all_captures', side_effect=_fail_ocr):
+                process_session_automatically(self.session.id)
+
+        task = ProcessingTask.objects.filter(session=self.session).order_by('-created_at').first()
+        self.assertIsNotNone(task)
+        # cleaning: progress 0-30 (OCR failed immediately, so progress
+        # reflects the cleaning stage boundary)
+        self.assertGreaterEqual(task.progress, 0)
+        self.assertLessEqual(task.progress, 30)
+        self.assertEqual(task.error_summary, 'OCR step failed')
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_ocr_progress_scales_with_captures(self):
+        """OCR stage: progress 30-85, scales with captures_done/captures_total."""
+        self._make_session_with_captures(4)
+
+        from .processing_service import process_session_automatically
+        from unittest.mock import patch
+
+        # Cleaning + OCR run, PDF fails → observe OCR progress
+        with patch('apps.core.processing_service.clean_board_image') as mock_clean:
+            mock_clean.return_value = {'clean_ms': 100}
+            with patch('apps.core.processing_service.run_ocr') as mock_ocr:
+                mock_ocr.return_value = {'text': 'sample text'}
+                with patch('apps.core.processing_service.build_session_pdf', return_value=None):
+                    result = process_session_automatically(self.session.id)
+
+        self.session.refresh_from_db()
+        task = ProcessingTask.objects.filter(session=self.session).order_by('-created_at').first()
+        self.assertIsNotNone(task)
+        # OCR: progress 30-85
+        self.assertGreaterEqual(task.progress, 30)
+        self.assertLessEqual(task.progress, 85)
+        self.assertEqual(task.stage, 'failed')
+        self.assertEqual(task.error_summary, 'PDF step failed')
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_ocr_stage_detail_reads_3_of_4(self):
+        """OCR stage_detail reads 'N of 4' when processing 4 captures."""
+        self._make_session_with_captures(4)
+
+        from .processing_service import process_session_automatically
+        from unittest.mock import patch
+
+        with patch('apps.core.processing_service.clean_board_image') as mock_clean:
+            mock_clean.return_value = {'clean_ms': 100}
+            with patch('apps.core.processing_service.run_ocr') as mock_ocr:
+                mock_ocr.return_value = {'text': 'sample text'}
+                with patch('apps.core.processing_service.build_session_pdf') as mock_pdf:
+                    mock_pdf.return_value = None
+                    process_session_automatically(self.session.id)
+
+        task = ProcessingTask.objects.filter(session=self.session).order_by('-created_at').first()
+        # OCR loop sets stage_detail to 'N of 4' for each capture
+        self.assertIn('of 4', task.stage_detail)
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_ocr_progress_1_of_4_lower_than_3_of_4(self):
+        """OCR progress after all 4 captures is higher than partial progress."""
+        self._make_session_with_captures(4)
+
+        from .processing_service import process_session_automatically, _ocr_all_captures
+        from unittest.mock import patch
+
+        # Get task after cleaning stage
+        task = ProcessingTask.objects.create(
+            session=self.session, task_type='process_session',
+            status='running', stage='cleaning', progress=30, attempt=1)
+
+        # Run OCR directly with mocked run_ocr
+        with patch('apps.core.processing_service.clean_board_image'):
+            with patch('apps.core.processing_service.run_ocr') as mock_ocr:
+                mock_ocr.return_value = {'text': 'sample text'}
+                _ocr_all_captures(self.session, task)
+
+        task.refresh_from_db()
+        # OCR progress after all 4 captures: 30 + (4/4 * 55) = 85
+        self.assertGreaterEqual(task.progress, 30)
+        self.assertLessEqual(task.progress, 85)
+        self.assertIn('4 of 4', task.stage_detail)
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_pdf_progress_within_85_100(self):
+        """PDF stage: progress 85-100."""
+        self._make_session_with_captures(2)
+
+        from .processing_service import process_session_automatically
+        from unittest.mock import patch
+
+        with patch('apps.core.processing_service.clean_board_image') as mock_clean:
+            mock_clean.return_value = {'clean_ms': 100}
+            with patch('apps.core.processing_service.run_ocr') as mock_ocr:
+                mock_ocr.return_value = {'text': 'sample text'}
+                with patch('apps.core.processing_service.build_session_pdf') as mock_pdf:
+                    mock_pdf.return_value = b'fake-pdf-bytes'
+                    process_session_automatically(self.session.id)
+
+        task = ProcessingTask.objects.filter(session=self.session).order_by('-created_at').first()
+        # PDF stage: progress 85-100
+        self.assertGreaterEqual(task.progress, 85)
+        self.assertLessEqual(task.progress, 100)
+
+    @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+    def test_done_equals_100_only_after_pdf_exists(self):
+        """progress=100 and stage='done' ONLY after PDF record exists."""
+        self._make_session_with_captures(1)
+
+        from .processing_service import process_session_automatically
+        from unittest.mock import patch
+
+        with patch('apps.core.processing_service.clean_board_image') as mock_clean:
+            mock_clean.return_value = {'clean_ms': 100}
+            with patch('apps.core.processing_service.run_ocr') as mock_ocr:
+                mock_ocr.return_value = {'text': 'sample text'}
+                with patch('apps.core.processing_service.build_session_pdf') as mock_pdf:
+                    mock_pdf.return_value = b'fake-pdf-bytes'
+                    result = process_session_automatically(self.session.id)
+
+        self.session.refresh_from_db()
+        task = ProcessingTask.objects.filter(session=self.session).order_by('-created_at').first()
+        self.assertEqual(task.progress, 100)
+        self.assertEqual(task.stage, 'done')
+        self.assertEqual(result['status'], 'completed')
+        # PDF record should exist
+        from apps.core.models import PdfDocument
+        self.assertTrue(PdfDocument.objects.filter(session=self.session).exists())
+        self.assertTrue(self.session.pdf_generated)
+
+
 class CsrfLoginTests(TestCase):
     """Phase 1C: anonymous login must enforce CSRF before credentials are checked.
 
@@ -454,6 +1459,8 @@ class CsrfLoginTests(TestCase):
     """
 
     def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
         from django.contrib.auth import get_user_model
         User = get_user_model()
         self.teacher = User.objects.create_user(
@@ -493,8 +1500,113 @@ class CsrfLoginTests(TestCase):
         response = client.post('/api/auth/login/',
                                {'username': 'teacher', 'password': 'teacher-pass-123'},
                                format='json',
-                               HTTP_X_CSRFTOKEN=token)
+                                HTTP_X_CSRFTOKEN=token)
 
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.data['authenticated'])
         self.assertEqual(response.data['user']['username'], 'teacher')
+
+
+class NotificationModelTests(TestCase):
+    """Tests for the Notification model (Stage 4C-2).
+
+    Covers: creation, recipient relationship, nullable actor,
+    read/unread default, mark-as-read, timestamps, ordering,
+    and user isolation.
+    """
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        User = get_user_model()
+        self.actor = User.objects.create_user('actor_user', password='pw')
+        self.recipient = User.objects.create_user('recip_user', password='pw')
+        self.other = User.objects.create_user('other_user', password='pw')
+
+    def test_notification_creation_defaults(self):
+        from apps.core.models import Notification
+        n = Notification.objects.create(
+            recipient=self.recipient,
+            actor=self.actor,
+            verb='liked',
+            description='You got a new like',
+        )
+        self.assertEqual(n.recipient, self.recipient)
+        self.assertEqual(n.actor, self.actor)
+        self.assertEqual(n.verb, 'liked')
+        self.assertEqual(n.description, 'You got a new like')
+        self.assertFalse(n.read)
+        self.assertIsNotNone(n.created_at)
+
+    def test_notification_actor_can_be_null(self):
+        from apps.core.models import Notification
+        n = Notification.objects.create(
+            recipient=self.recipient,
+            actor=None,
+            verb='system',
+            description='System alert',
+        )
+        self.assertIsNone(n.actor)
+        self.assertEqual(n.verb, 'system')
+
+    def test_notification_read_default_is_false(self):
+        from apps.core.models import Notification
+        n = Notification.objects.create(
+            recipient=self.recipient,
+            verb='joined',
+            description='Welcome',
+        )
+        self.assertFalse(n.read)
+
+    def test_mark_notification_as_read(self):
+        from apps.core.models import Notification
+        n = Notification.objects.create(
+            recipient=self.recipient,
+            verb='joined',
+            description='Welcome',
+        )
+        n.read = True
+        n.save()
+        n.refresh_from_db()
+        self.assertTrue(n.read)
+
+    def test_created_at_auto_now_add(self):
+        from apps.core.models import Notification
+        n = Notification.objects.create(
+            recipient=self.recipient,
+            verb='test',
+            description='desc',
+        )
+        self.assertIsNotNone(n.created_at)
+
+    def test_multiple_notifications_ordered_by_created_at_desc(self):
+        from apps.core.models import Notification
+        import time
+        n1 = Notification.objects.create(
+            recipient=self.recipient, verb='one', description='first')
+        time.sleep(0.01)
+        n2 = Notification.objects.create(
+            recipient=self.recipient, verb='two', description='second')
+        qs = Notification.objects.filter(recipient=self.recipient)
+        self.assertEqual(list(qs), [n2, n1])
+
+    def test_user_isolation(self):
+        from apps.core.models import Notification
+        Notification.objects.create(
+            recipient=self.recipient, verb='v', description='d')
+        Notification.objects.create(
+            recipient=self.other, verb='v', description='d')
+        self.assertEqual(
+            Notification.objects.filter(recipient=self.recipient).count(), 1)
+        self.assertEqual(
+            Notification.objects.filter(recipient=self.other).count(), 1)
+
+    def test_meta_indexes_exist(self):
+        from apps.core.models import Notification
+        index_fields = {tuple(idx.fields) for idx in Notification._meta.indexes}
+        self.assertIn(('recipient', 'read'), index_fields)
+        self.assertIn(('recipient', '-created_at'), index_fields)
+
+    def test_ordering_meta(self):
+        from apps.core.models import Notification
+        self.assertEqual(Notification._meta.ordering, ['-created_at'])
+

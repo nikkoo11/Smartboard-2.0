@@ -2,6 +2,9 @@
 import { ref, onMounted } from 'vue'
 import { Search, FileText, Download, Trash2 } from 'lucide-vue-next'
 import { api, request } from '../services/api.js'
+import { useAuth } from '../composables/useAuth.js'
+
+const { isStudent } = useAuth()
 
 const pdfs            = ref([])
 const pdfNext         = ref(null)
@@ -82,11 +85,17 @@ async function deletePdf(p) {
   } catch { error.value = 'Failed to delete PDF' }
 }
 
-function viewPdf(p)     { if (p.file) window.open(p.file, '_blank') }
+function viewPdf(p) {
+  window.open(`/api/pdfs/${p.id}/download/`, '_blank')
+}
 function downloadPdf(p) {
-  if (!p.file) return
-  const a = document.createElement('a'); a.href = p.file; a.download = ''; a.target = '_blank'
-  document.body.appendChild(a); a.click(); document.body.removeChild(a)
+  const a = document.createElement('a')
+  a.href = `/api/pdfs/${p.id}/download/?download=1`
+  a.download = ''
+  a.target = '_blank'
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
 }
 
 function formatDate(s) {
@@ -105,7 +114,7 @@ onMounted(async () => { await fetchSessions(); await fetchPdfs() })
     </div>
 
     <!-- Generate PDF panel -->
-    <div class="card mb-4">
+    <div v-if="!isStudent" class="card mb-4">
       <div class="section-title">Generate PDF from session</div>
       <div style="display:flex; flex-wrap:wrap; align-items:center; gap:.625rem; margin-bottom:.625rem;">
         <select v-model="selectedSession" style="flex:1; min-width:200px; max-width:400px;">
@@ -168,7 +177,13 @@ onMounted(async () => { await fetchSessions(); await fetchPdfs() })
                   <button class="btn btn-secondary btn-sm" @click="downloadPdf(p)">
                     <Download style="width:13px;height:13px;" /> Download
                   </button>
-                  <button class="btn btn-ghost" @click="deletePdf(p)" title="Delete" style="color:var(--danger);">
+                  <button
+                    v-if="!isStudent"
+                    class="btn btn-ghost"
+                    @click="deletePdf(p)"
+                    title="Delete"
+                    style="color:var(--danger);"
+                  >
                     <Trash2 style="width:15px;height:15px;" />
                   </button>
                 </div>

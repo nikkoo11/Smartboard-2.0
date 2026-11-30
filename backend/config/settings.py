@@ -1,13 +1,47 @@
 import os
 from pathlib import Path
 from dotenv import load_dotenv
+from django.core.exceptions import ImproperlyConfigured
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / '.env')
 
 
-SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', 'dev-secret-key-change-me')
-DEBUG = os.environ.get('DJANGO_DEBUG', 'True') == 'True'
+DEBUG = os.environ.get('DJANGO_DEBUG', 'False') == 'True'
+
+_secret_key = os.environ.get('DJANGO_SECRET_KEY', '')
+if _secret_key is None or not _secret_key.strip():
+    raise ImproperlyConfigured(
+        'DJANGO_SECRET_KEY must be set to a non-empty value in the environment. '
+        'Configure backend/.env or set the DJANGO_SECRET_KEY environment variable.'
+    )
+SECRET_KEY = _secret_key.strip()
 ALLOWED_HOSTS = os.environ.get('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
+
+# Trusted HTTPS proxy: set DJANGO_TRUSTED_PROXY=true when Django sits behind a
+# reverse proxy that terminates HTTPS (e.g., nginx). When true, Django uses
+# X-Forwarded-Proto to determine the request scheme and does not perform its
+# own HTTP->HTTPS redirect, avoiding redirect loops. Only enable this when the
+# proxy is trusted to strip/rewrite X-Forwarded-Proto from untrusted clients.
+_TRUSTED_PROXY = os.environ.get('DJANGO_TRUSTED_PROXY', 'False') == 'True'
+
+# Secure cookies are required in production (DEBUG=False). Local HTTP
+# development (DEBUG=True) keeps them False so the dev server works over HTTP.
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+SESSION_COOKIE_HTTPONLY = True
+CSRF_COOKIE_HTTPONLY = True
+
+if _TRUSTED_PROXY:
+    # Proxy terminates HTTPS; Django sees internal HTTP. Trust the proxy's
+    # X-Forwarded-Proto header and do not redirect (proxy handles HTTPS).
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SECURE_SSL_REDIRECT = False
+elif not DEBUG:
+    # No trusted proxy: Django handles HTTPS termination directly.
+    SECURE_SSL_REDIRECT = True
+else:
+    SECURE_SSL_REDIRECT = False
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -15,10 +49,12 @@ INSTALLED_APPS = [
     'django.contrib.contenttypes',
     'django.contrib.sessions',
     'django.contrib.messages',
-    'django.contrib.staticfiles', 'apps.documents',
+    'django.contrib.staticfiles',
+    'apps.documents',
     'apps.capture',
     'apps.assistant',
-    'apps.core', 'corsheaders',
+    'apps.core',
+    'corsheaders',
 ]
 
 MIDDLEWARE = [
@@ -106,6 +142,25 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
     ],
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': '5/min',
+        'user': '10/min',
+        # ESP32 device API rate limits (protective, configurable).
+        'device_status': '60/min',
+        'device_processing': '60/min',
+        'device_capture_request': '10/min',
+        'device_capture_upload': '30/min',
+        'device_end_session': '5/min',
+        'device_finalize': '5/min',
+        'device_retry': '5/min',
+        'device_info': '10/min',
+    },
 }
 
-
+AUTH_PASSWORD_VALIDATORS = [
+    {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator',
+     'OPTIONS': {'min_length': 8}},
+    {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
+]

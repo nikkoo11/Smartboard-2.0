@@ -2,6 +2,7 @@
 import { ref, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { api } from '../services/api.js'
+import { Play, Square, RefreshCw } from 'lucide-vue-next'
 
 const route    = useRoute()
 const id       = route.params.id
@@ -12,6 +13,9 @@ const pdfs     = ref([])
 const loading  = ref(false)
 const error    = ref('')
 const enlarged = ref(null)
+const arming   = ref(false)
+const processingStatus = ref({ status: 'idle' })
+const retryingProcessing = ref(false)
 
 const statusLabels = { draft:'Draft', capturing:'Capturing', processing:'Processing', finalized:'Finalized' }
 
@@ -27,8 +31,41 @@ async function fetchData() {
       const pd = await api.pdfs('?session=' + id)
       pdfs.value = Array.isArray(pd) ? pd : (pd.results || [])
     } catch {}
+    if (session.value?.id) {
+      try { processingStatus.value = await api.processingStatus(session.value.id) } catch { processingStatus.value = { status: 'idle' } }
+    }
   } catch { error.value = 'Failed to load session details' }
   finally { loading.value = false }
+}
+
+async function armSession() {
+  if (!session.value || arming.value) return
+  arming.value = true
+  try {
+    await api.armSession(id)
+    await fetchData()
+  } catch { error.value = 'Failed to arm session' }
+  finally { arming.value = false }
+}
+
+async function disarmSession() {
+  if (!session.value || arming.value) return
+  arming.value = true
+  try {
+    await api.disarmSession(id)
+    await fetchData()
+  } catch { error.value = 'Failed to disarm session' }
+  finally { arming.value = false }
+}
+
+async function retryProcessing() {
+  if (!session.value || retryingProcessing.value) return
+  retryingProcessing.value = true
+  try {
+    await api.retryProcessing(session.value.id)
+    await fetchData()
+  } catch { error.value = 'Failed to retry processing' }
+  finally { retryingProcessing.value = false }
 }
 
 function formatDate(s) {
@@ -57,7 +94,29 @@ onMounted(fetchData)
         <h1>{{ session ? session.title : 'Session Detail' }}</h1>
         <p v-if="session">{{ session.course_code }} – {{ session.course_name }} · {{ session.date }}</p>
       </div>
-      <router-link :to="'/capture?session=' + id" class="btn btn-primary btn-sm">Open in Capture →</router-link>
+      <div style="display:flex; align-items:center; gap:.5rem;">
+        <button
+          v-if="session && (session.status === 'draft' || session.status === 'processing')"
+          class="btn btn-primary btn-sm"
+          @click="armSession"
+          :disabled="arming"
+        >
+          <Play style="width:14px;height:14px;" />
+          <span v-if="arming" class="spinner" style="width:12px;height:12px;border-width:2px;"></span>
+          Start Capture
+        </button>
+        <button
+          v-else-if="session && session.status === 'capturing'"
+          class="btn btn-warning btn-sm"
+          @click="disarmSession"
+          :disabled="arming"
+        >
+          <Square style="width:14px;height:14px;" />
+          <span v-if="arming" class="spinner" style="width:12px;height:12px;border-width:2px;"></span>
+          Stop Capture
+        </button>
+        <router-link :to="'/capture?session=' + id" class="btn btn-secondary btn-sm">Open in Capture →</router-link>
+      </div>
     </div>
 
     <div v-if="error" class="alert alert-error">{{ error }}</div>
@@ -83,6 +142,46 @@ onMounted(fetchData)
         <div v-if="session.notes" style="grid-column:1/-1;">
           <div class="section-title">Notes</div>
           <div style="white-space:pre-wrap; font-size:.875rem; color:var(--muted);">{{ session.notes }}</div>
+        </div>
+      </div>
+
+      <!-- Processing Status -->
+      <div v-if="session.status === 'processing' || processingStatus.processing_status" style="margin-top:1rem; padding-top:1rem; border-top:1px solid var(--border);">
+        <div class="section-title" style="margin-bottom:.5rem;">Automatic Processing</div>
+        <div v-if="processingStatus.processing_status">
+          <div style="display:flex; align-items:center; gap:.75rem; flex-wrap:wrap;">
+            <span :class="'badge badge-' + (processingStatus.processing_status === 'completed' ? 'success' : processingStatus.processing_status === 'failed' ? 'danger' : 'processing')" style="text-transform:capitalize;">
+              {{ processingStatus.processing_status }}
+            </span>
+            <span v-if="processingStatus.processing_error" style="font-size:.75rem; color:var(--danger);">Error: {{ processingStatus.processing_error }}</span>
+          </div>
+          
+          <div v-if="processingStatus.processing_status === 'failed'" class="alert alert-error" style="margin-top:.5rem;">
+            <div><strong>Processing Failed</strong></div>
+            <div style="font-size:.8125rem; margin-top:.25rem;">{{ processingStatus.processing_error || 'Unknown error' }}</div>
+            <div style="margin-top:.5rem;">
+              <button class="btn btn-primary btn-sm" @click="retryProcessing" :disabled="retryingProcessing">
+                <RefreshCw v-if="retryingProcessing" style="width:12px;height:12px; animation:spin 1s linear infinite;" />
+                {{ retryingProcessing ? 'Retrying…' : 'Retry Processing' }}
+              </button>
+            </div>
+          </div>
+          
+          <div v-else-if="processingStatus.processing_status === 'completed'" class="alert alert-success" style="margin-top:.5rem;">
+            <div><strong>Processing Completed Successfully</strong></div>
+            <div style="font-size:.8125rem; margin-top:.25rem;">
+              PDF Generated: {{ processingStatus.pdf_generated ? 'Yes' : 'No' }} | 
+              Email Sent: {{ processingStatus.email_sent ? 'Yes' : 'No' }} | 
+              Retries: {{ processingStatus.retry_count || 0 }}
+            </div>
+          </div>
+          
+          <div v-else-if="processingStatus.processing_status !== 'idle'" class="alert alert-info" style="margin-top:.5rem;">
+            <div style="display:flex; align-items:center; gap:.5rem;">
+              <span class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
+              <span>Automatic processing in progress: {{ processingStatus.processing_status }}</span>
+            </div>
+          </div>
         </div>
       </div>
     </div>

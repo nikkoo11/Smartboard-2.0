@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Course, CourseMeeting, LessonSession, Capture, PdfDocument
+from .models import Course, CourseMeeting, LessonSession, Capture, PdfDocument, CaptureCommand, Notification
 
 
 class CourseMeetingSerializer(serializers.ModelSerializer):
@@ -33,6 +33,9 @@ class CourseSerializer(serializers.ModelSerializer):
 class LessonSessionSerializer(serializers.ModelSerializer):
     course_name = serializers.CharField(source='course.name', read_only=True)
     course_code = serializers.CharField(source='course.code', read_only=True)
+    # The owner is set by the server. A value sent by the browser is ignored.
+    owner = serializers.PrimaryKeyRelatedField(read_only=True)
+    owner_name = serializers.CharField(source='owner.username', read_only=True)
     capture_count = serializers.SerializerMethodField()
     pdf_count = serializers.SerializerMethodField()
 
@@ -52,6 +55,8 @@ class LessonSessionSerializer(serializers.ModelSerializer):
         The rule is checked when a session is created, or when an existing
         session changes from a closed status to an open one. Editing the title
         or notes of an already-open session is never blocked.
+        The message does not name the other session, because it may belong
+        to another teacher.
         """
         open_statuses = LessonSession.OPEN_STATUSES
         creating = self.instance is None
@@ -66,27 +71,65 @@ class LessonSessionSerializer(serializers.ModelSerializer):
             others = LessonSession.objects.filter(course=course, status__in=open_statuses)
             if self.instance is not None:
                 others = others.exclude(pk=self.instance.pk)
-            other = others.order_by('-date', '-created_at').first()
-            if other is not None:
+            if others.exists():
                 raise serializers.ValidationError({
-                    'course': 'Session "%s" (%s) is still open for this class. '
-                              'Finalize it first.' % (other.title, other.date)
+                    'course': 'An open session already exists for this class. '
+                              'Finalize it first.'
                 })
         return attrs
 
 
 class CaptureSerializer(serializers.ModelSerializer):
     session_title = serializers.CharField(source='session.title', read_only=True)
+    command_id = serializers.UUIDField(write_only=True, required=False, allow_null=True)
+    tab_id = serializers.CharField(write_only=True, required=False, allow_null=True, allow_blank=True)
 
     class Meta:
         model = Capture
         fields = '__all__'
 
+    def create(self, validated_data):
+        # command_id and tab_id are not model fields; pop them before save
+        validated_data.pop('command_id', None)
+        validated_data.pop('tab_id', None)
+        return super().create(validated_data)
+
 
 class PdfDocumentSerializer(serializers.ModelSerializer):
     session_title = serializers.CharField(source='session.title', read_only=True)
     course_name = serializers.CharField(source='session.course.name', read_only=True)
+    download_url = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = PdfDocument
-        fields = '__all__'
+        fields = [
+            'id', 'session', 'capture', 'session_title', 'course_name',
+            'download_url', 'created_at',
+        ]
+
+    def get_download_url(self, obj):
+        request = self.context.get('request')
+        if request is None:
+            return None
+        return request.build_absolute_uri(f'/api/pdfs/{obj.id}/download/')
+
+
+class NotificationSerializer(serializers.ModelSerializer):
+    """Serializer for a user's own notifications.
+
+    Only identity information about the actor is exposed. The recipient is
+    never writable through this serializer.
+    """
+    actor = serializers.PrimaryKeyRelatedField(read_only=True)
+    actor_username = serializers.SerializerMethodField(read_only=True)
+
+    class Meta:
+        model = Notification
+        fields = [
+            'id', 'actor', 'actor_username', 'verb', 'description',
+            'read', 'created_at',
+        ]
+        read_only_fields = fields
+
+    def get_actor_username(self, obj):
+        return obj.actor.username if obj.actor else None

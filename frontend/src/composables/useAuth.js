@@ -37,6 +37,19 @@ async function run(task) {
 
 export function useAuth() {
   const isAuthenticated = computed(() => Boolean(user.value && user.value.id))
+  const role = computed(() => (user.value && user.value.role) || null)
+  const teacherApprovalStatus = computed(
+    () => (user.value && user.value.teacher_approval_status) || null
+  )
+  const isAdmin = computed(() => role.value === 'admin')
+  const isTeacher = computed(() => role.value === 'teacher')
+  const isStudent = computed(() => role.value === 'student')
+  const isPendingTeacher = computed(
+    () => teacherApprovalStatus.value === 'pending'
+  )
+  const isRejectedTeacher = computed(
+    () => teacherApprovalStatus.value === 'rejected'
+  )
 
   async function login(username, password) {
     return run(async () => {
@@ -75,7 +88,15 @@ export function useAuth() {
     return run(async () => {
       try {
         const data = await api.me()
-        user.value = data ? { id: data.id, username: data.username, display_name: data.display_name } : null
+        user.value = data
+          ? {
+              id: data.id,
+              username: data.username,
+              display_name: data.display_name,
+              role: data.role,
+              teacher_approval_status: data.teacher_approval_status,
+            }
+          : null
         error.value = null
         return data
       } catch (e) {
@@ -95,6 +116,13 @@ export function useAuth() {
     loading,
     error,
     isAuthenticated,
+    role,
+    teacherApprovalStatus,
+    isAdmin,
+    isTeacher,
+    isStudent,
+    isPendingTeacher,
+    isRejectedTeacher,
     login,
     logout,
     hydrate,

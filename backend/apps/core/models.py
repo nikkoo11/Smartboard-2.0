@@ -1,8 +1,11 @@
-﻿from django.db import models
+﻿import uuid
+from django.conf import settings
+from django.db import models
 
 class Course(models.Model):
     code = models.CharField(max_length=50)
     name = models.CharField(max_length=200)
+    year_level = models.CharField(max_length=50, blank=True, default='')
     section = models.CharField(max_length=100, blank=True)
     schedule = models.CharField(max_length=200, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -46,10 +49,25 @@ class LessonSession(models.Model):
         ('processing', 'Processing'),
         ('finalized', 'Finalized'),
     ]
+    PROCESSING_STATUS_CHOICES = [
+        ('idle', 'Idle'),
+        ('pending', 'Pending'),
+        ('cleaning', 'Cleaning Images'),
+        ('ocr', 'Performing OCR'),
+        ('pdf', 'Generating PDF'),
+        ('email', 'Sending Email'),
+        ('completed', 'Completed'),
+        ('failed', 'Failed'),
+    ]
     # A session in one of these statuses counts as "open".
     OPEN_STATUSES = ('draft', 'capturing')
 
     course = models.ForeignKey(Course, on_delete=models.CASCADE, related_name='sessions')
+    # The teacher who owns this session. Set by the server, never by the browser.
+    # Sessions created before roles existed have no owner (only admins see them).
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name='lesson_sessions')
     title = models.CharField(max_length=200)
     date = models.DateField()
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='draft')
@@ -57,6 +75,15 @@ class LessonSession(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     ended_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    
+    # Automatic processing fields
+    processing_status = models.CharField(max_length=20, choices=PROCESSING_STATUS_CHOICES, default='idle')
+    processing_error = models.TextField(blank=True, default='')
+    processing_started_at = models.DateTimeField(null=True, blank=True)
+    processing_completed_at = models.DateTimeField(null=True, blank=True)
+    retry_count = models.PositiveIntegerField(default=0)
+    pdf_generated = models.BooleanField(default=False)
+    email_sent = models.BooleanField(default=False)
 
     def __str__(self):
         return self.title
@@ -79,9 +106,47 @@ class Capture(models.Model):
     error_message = models.TextField(blank=True, default='')
     processed_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    capture_command = models.OneToOneField(
+        'CaptureCommand', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='capture_record')
 
     def __str__(self):
         return f'Capture for {self.session}'
+
+
+class CaptureCommand(models.Model):
+    """A single capture requested by the ESP32 physical button.
+
+    Each short press creates one row. The browser claims, processes, and
+    acknowledges commands individually so no press is silently lost and
+    no duplicate image is saved.
+    """
+    STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('processing', 'Processing'),
+        ('completed', 'Completed'),
+        ('failed', 'Failed'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    session = models.ForeignKey(
+        LessonSession, on_delete=models.CASCADE, related_name='capture_commands')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
+    created_at = models.DateTimeField(auto_now_add=True)
+    claimed_at = models.DateTimeField(null=True, blank=True)
+    claimed_by = models.CharField(max_length=200, null=True, blank=True)
+    claim_expires_at = models.DateTimeField(null=True, blank=True)
+    error_message = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['created_at']
+        indexes = [
+            models.Index(fields=['session', 'status']),
+            models.Index(fields=['status', 'created_at']),
+        ]
+
+    def __str__(self):
+        return f'CaptureCommand({self.id}) for {self.session} ({self.status})'
 
 
 class PdfDocument(models.Model):
@@ -107,6 +172,7 @@ class CameraState(models.Model):
     armed_at = models.DateTimeField(null=True, blank=True)
     expires_at = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
+    last_seen = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
         return 'CameraState(armed_session=%s)' % self.armed_session_id
@@ -114,3 +180,271 @@ class CameraState(models.Model):
     def save(self, *args, **kwargs):
         self.pk = 1  # enforce singleton
         super().save(*args, **kwargs)
+
+
+class ProcessingTask(models.Model):
+    """Background task for session processing.
+    
+    Simple database-backed task queue for automatic session processing.
+    A worker process (management command) polls for pending tasks and executes them.
+    """
+    STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('running', 'Running'),
+        ('completed', 'Completed'),
+        ('failed', 'Failed'),
+    ]
+    TASK_TYPE_CHOICES = [
+        ('process_session', 'Process Session'),
+        ('retry_session', 'Retry Session'),
+    ]
+    STAGE_CHOICES = [
+        ('queued', 'Queued'),
+        ('cleaning', 'Cleaning Images'),
+        ('ocr', 'Performing OCR'),
+        ('pdf', 'Generating PDF'),
+        ('done', 'Done'),
+        ('failed', 'Failed'),
+    ]
+    
+    session = models.ForeignKey(LessonSession, on_delete=models.CASCADE, related_name='processing_tasks')
+    task_type = models.CharField(max_length=20, choices=TASK_TYPE_CHOICES, default='process_session')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
+    error_message = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    retry_count = models.PositiveIntegerField(default=0)
+    # Progress reporting fields
+    progress = models.PositiveIntegerField(default=0)
+    stage = models.CharField(max_length=20, choices=STAGE_CHOICES, default='queued')
+    stage_detail = models.CharField(max_length=64, blank=True, default='')
+    error_summary = models.CharField(max_length=60, blank=True, default='')
+    attempt = models.PositiveIntegerField(default=1)
+    
+    class Meta:
+        ordering = ['created_at']
+        indexes = [
+            models.Index(fields=['status', 'created_at']),
+        ]
+    
+    def __str__(self):
+        return f'ProcessingTask({self.task_type}) for {self.session}'
+
+
+class StudentProfile(models.Model):
+    """Student academic profile linked to a Django User.
+
+    A user with a StudentProfile is a student. The profile carries the
+    academic group (program, year level, section) and a unique student id.
+    """
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='student_profile',
+    )
+    student_id = models.CharField(max_length=50, unique=True)
+    program = models.CharField(max_length=100, blank=True, default='')
+    year_level = models.CharField(max_length=50, blank=True, default='')
+    section = models.CharField(max_length=100, blank=True, default='')
+    course = models.ForeignKey(
+        'Course',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='enrolled_students',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['student_id']),
+            models.Index(fields=['course']),
+        ]
+
+    def __str__(self):
+        return f'{self.student_id} - {self.user.username}'
+
+
+def generate_registration_code():
+    """Generate a secure, non-sequential registration code."""
+    import secrets
+    return secrets.token_urlsafe(16)
+
+
+class RegistrationCode(models.Model):
+    """One-time-use registration code for student self-registration.
+
+    An admin creates a code. A student presents the code during
+    registration to claim a student account.
+    """
+    code = models.CharField(max_length=64, unique=True, default=generate_registration_code)
+    program = models.CharField(max_length=100, blank=True, default='')
+    year_level = models.CharField(max_length=50, blank=True, default='')
+    section = models.CharField(max_length=100, blank=True, default='')
+    expires_at = models.DateTimeField(null=True, blank=True)
+    max_registrations = models.PositiveIntegerField()
+    registration_count = models.PositiveIntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='created_registration_codes',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['code']),
+            models.Index(fields=['is_active', 'expires_at']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(max_registrations__gt=0),
+                name='registration_code_max_registrations_positive',
+            ),
+        ]
+
+    def __str__(self):
+        return self.code
+
+    def is_valid(self):
+        from django.utils import timezone
+        if not self.is_active:
+            return False
+        if self.expires_at is not None and timezone.now() >= self.expires_at:
+            return False
+        return self.registration_count < self.max_registrations
+
+
+class TeacherProfile(models.Model):
+    """Teacher account with explicit approval status.
+
+    A user is a teacher only when they have a TeacherProfile with
+    approval_status='approved'. Pending and rejected profiles do not
+    receive teacher permissions.
+    """
+    APPROVAL_PENDING = 'pending'
+    APPROVAL_APPROVED = 'approved'
+    APPROVAL_REJECTED = 'rejected'
+
+    APPROVAL_CHOICES = [
+        (APPROVAL_PENDING, 'Pending'),
+        (APPROVAL_APPROVED, 'Approved'),
+        (APPROVAL_REJECTED, 'Rejected'),
+    ]
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='teacher_profile',
+    )
+    approval_status = models.CharField(
+        max_length=20,
+        choices=APPROVAL_CHOICES,
+        default=APPROVAL_PENDING,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['approval_status']),
+        ]
+
+    def __str__(self):
+        return f'{self.user.username} - {self.get_approval_status_display()}'
+
+    def is_approved(self):
+        return self.approval_status == self.APPROVAL_APPROVED
+
+
+class Notification(models.Model):
+    """In-app notification for a specific recipient.
+
+    Actor may be null for system-generated notifications.
+    Notifications are never shared between recipients.
+    """
+    recipient = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='notifications',
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='sent_notifications',
+    )
+    verb = models.CharField(max_length=100)
+    description = models.TextField()
+    read = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['recipient', 'read']),
+            models.Index(fields=['recipient', '-created_at']),
+        ]
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'Notification for {self.recipient.username}: {self.verb}'
+
+
+def generate_enrollment_code():
+    """Generate a secure, non-sequential section enrollment code."""
+    import secrets
+    return secrets.token_urlsafe(16)
+
+
+class SectionEnrollmentCode(models.Model):
+    """Teacher-generated code for students to join a course section.
+
+    Links a specific Course (subject + section) to the teacher who created
+    the code. Students present the code to join the section.
+    """
+    code = models.CharField(max_length=64, unique=True, default=generate_enrollment_code)
+    course = models.ForeignKey(
+        'Course',
+        on_delete=models.CASCADE,
+        related_name='enrollment_codes',
+    )
+    teacher = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='created_enrollment_codes',
+    )
+    max_uses = models.PositiveIntegerField()
+    use_count = models.PositiveIntegerField(default=0)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['code']),
+            models.Index(fields=['course', 'is_active']),
+            models.Index(fields=['teacher', 'is_active']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(max_uses__gt=0),
+                name='section_enrollment_code_max_uses_positive',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.code} for {self.course.code}'
+
+    def is_valid(self):
+        from django.utils import timezone
+        if not self.is_active:
+            return False
+        if self.expires_at is not None and timezone.now() >= self.expires_at:
+            return False
+        return self.use_count < self.max_uses

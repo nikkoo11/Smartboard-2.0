@@ -11,10 +11,6 @@ function getCookie(name) {
 
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
-function isDevicePath(path) {
-  return String(path || '').startsWith('/device/') || String(path || '').startsWith('device/')
-}
-
 async function ensureCsrfCookie() {
   if (getCookie(CSRF_COOKIE_NAME)) return
   const res = await fetch(`${API_BASE}/csrf-token/`, {
@@ -42,9 +38,7 @@ async function request(path, options = {}) {
     }
   }
 
-  const deviceRequest = isDevicePath(path)
-
-  if (UNSAFE_METHODS.has(method) && !deviceRequest) {
+  if (UNSAFE_METHODS.has(method) && !options.skipCsrf) {
     await ensureCsrfCookie()
     const token = getCookie(CSRF_COOKIE_NAME)
     if (token) headers.set(CSRF_HEADER_NAME, token)
@@ -105,6 +99,12 @@ export const api = {
   login: ({ username, password }) => request('/auth/login/', { method: 'POST', body: { username, password } }),
   logout: () => request('/auth/logout/', { method: 'POST' }),
   me: () => request('/auth/me/'),
+  // Student registration
+  registerStudent: (data) => request('/auth/register/student/', { method: 'POST', body: data }),
+  // Student section enrollment
+  joinSection: (data) => request('/student/join-section/', { method: 'POST', body: data }),
+  // Teacher registration
+  registerTeacher: (data) => request('/auth/register/teacher/', { method: 'POST', body: data }),
   courses: (search = '') => {
     const query = search ? `?search=${encodeURIComponent(search)}` : ''
     return request(`/courses/${query}`)
@@ -113,10 +113,18 @@ export const api = {
   updateCourse: (id, data) => request(`/courses/${id}/`, { method: 'PATCH', body: data }),
   deleteCourse: (id) => request(`/courses/${id}/`, { method: 'DELETE' }),
   sessions: (params = '') => request(`/sessions/${params}`),
+  teachers: (params = '') => request(`/teachers/${params}`),
+  // Teacher approvals (admin only)
+  teacherApprovals: () => request('/teacher-approvals/'),
+  getTeacherApproval: (id) => request(`/teacher-approvals/${id}/`),
+  approveTeacher: (id) => request(`/teacher-approvals/${id}/approve/`, { method: 'POST' }),
+  rejectTeacher: (id) => request(`/teacher-approvals/${id}/reject/`, { method: 'POST' }),
   session: (id) => request(`/sessions/${id}/`),
   createSession: (data) => request('/sessions/', { method: 'POST', body: data }),
   updateSession: (id, data) => request(`/sessions/${id}/`, { method: 'PATCH', body: data }),
   deleteSession: (id) => request(`/sessions/${id}/`, { method: 'DELETE' }),
+  armSession: (id) => request(`/sessions/${id}/arm/`, { method: 'POST' }),
+  disarmSession: (id) => request(`/sessions/${id}/disarm/`, { method: 'POST' }),
   generatePdf: (id) => request(`/sessions/${id}/generate-pdf/`, { method: 'POST' }),
   generateCapturePdf: (id) => request(`/captures/${id}/generate-pdf/`, { method: 'POST' }),
   captures: (params = '') => request(`/captures/${params}`),
@@ -129,6 +137,25 @@ export const api = {
   pdfs: (params = '') => request(`/pdfs/${params}`),
   pdf: (id) => request(`/pdfs/${id}/`),
   deletePdf: (id) => request(`/pdfs/${id}/`, { method: 'DELETE' }),
+  // Device processing endpoints
+  retryProcessing: (sessionId) => request('/device/retry-processing/', { method: 'POST', body: { session_id: sessionId } }),
+  // Processing status via authenticated session endpoint (not device endpoint)
+  processingStatus: (sessionId) => api.session(sessionId),
+  // Device endpoints (for ESP32)
+  deviceEndSession: () => request('/device/end-session/', { method: 'POST', skipCsrf: true }),
+  // Capture commands (teacher-authenticated, session-scoped)
+  captureCommands: (params = '') => request(`/device/capture-commands/${params}`),
+  claimCaptureCommand: (commandId, tabId) =>
+    request(`/device/capture-commands/${commandId}/claim/`, { method: 'POST', body: { tab_id: tabId } }),
+  completeCaptureCommand: (commandId, captureId) =>
+    request(`/device/capture-commands/${commandId}/complete/`, { method: 'POST', body: { capture_id: captureId } }),
+  failCaptureCommand: (commandId, errorMessage) =>
+    request(`/device/capture-commands/${commandId}/fail/`, { method: 'POST', body: { error_message: errorMessage } }),
+  // Notifications (authenticated user's own notifications only)
+  notifications: (params = '') => request(`/notifications/${params}`),
+  notificationUnreadCount: () => request('/notifications/unread-count/'),
+  markNotificationRead: (id) => request(`/notifications/${id}/mark-read/`, { method: 'POST' }),
+  markAllNotificationsRead: () => request('/notifications/mark-all-read/', { method: 'POST' }),
 }
 
 export { request }

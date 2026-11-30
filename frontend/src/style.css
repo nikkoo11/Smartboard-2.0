@@ -42,43 +42,46 @@
 :root[data-theme="light"] {
   color-scheme: light;
 
-  --bg:        #f2f4f0;
+  --bg:        #ffffff;
   --panel:     #ffffff;
-  --panel2:    #eef1ec;
-  --surface-2: #eef1ec;
+  --panel2:    #f8fafc;
+  --surface-2: #f8fafc;
   --input-bg:  #ffffff;
-  --border:    #dde3da;
-  --border-strong: #c3ccc0;
+  --border:    #e2e8f0;
+  --border-strong: #cbd5e1;
 
-  --accent:    #2554d9;
-  --accent-h:  #1a43b8;
+  --accent:    #1e3a8a;
+  --accent-h:  #1e40af;
   --on-accent: #ffffff;
 
-  --text:      #1a2320;
-  --muted:     #5f6f67;
+  --text:      #172b4d;
+  --muted:     #64748b;
 
-  --success:   #1c8f5a;
-  --warning:   #b97a06;
-  --danger:    #cf3a36;
+--success:   #15803d;
+  --warning:   #b45309;
+  --danger:    #dc2626;
 
   --success-text: #136c43;
   --warning-text: #7a4f05;
   --danger-text:  #9b1c1c;
-  --info-text:    #1a3f9e;
+  --info-text:    #1e3a8a;
 
-  --shadow-card:  0 1px 2px rgba(20, 35, 28, .06), 0 1px 1px rgba(20, 35, 28, .04);
-  --shadow-modal: 0 24px 64px rgba(20, 35, 28, .25);
+  --shadow-card:  0 1px 3px rgba(23, 43, 77, 0.08), 0 1px 2px rgba(23, 43, 77, 0.04);
+  --shadow-modal: 0 24px 64px rgba(23, 43, 77, 0.15);
+
+  --radius:    .5rem;
+  --radius-lg: .75rem;
 }
 
-/* Sidebar is the same chalkboard in both themes */
-:root {
-  --sb-bg:          #0b1410;
-  --sb-border:      #18271f;
-  --sb-text:        #9db3a8;
-  --sb-text-strong: #eef3ee;
-  --sb-hover:       rgba(255, 255, 255, .06);
-  --sb-active:      rgba(122, 155, 255, .16);
-  --sb-accent:      #7a9bff;
+/* Sidebar — white theme navigation */
+:root[data-theme="light"] {
+  --sb-bg:          #ffffff;
+  --sb-border:      #e2e8f0;
+  --sb-text:        #64748b;
+  --sb-text-strong: #172b4d;
+  --sb-hover:       #f1f5f9;
+  --sb-active:      #dbeafe;
+  --sb-accent:      #1e3a8a;
 }
 
 /* ─── Reset & base ───────────────────────────────────────────────────── */
@@ -141,7 +144,7 @@ h1, h2, h3 {
 }
 .sidebar-brand-icon svg {
   width: 19px; height: 19px;
-  stroke: #0c1424; fill: none; stroke-width: 2;
+  stroke: var(--on-accent); fill: none; stroke-width: 2;
   stroke-linecap: round; stroke-linejoin: round;
 }
 .sidebar-brand-name {
@@ -459,7 +462,7 @@ tbody tr:hover { background: color-mix(in srgb, var(--panel2) 70%, transparent);
 .overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, .75);
+  background: rgba(23, 43, 77, 0.65);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -515,7 +518,7 @@ tbody tr:hover { background: color-mix(in srgb, var(--panel2) 70%, transparent);
     display: block;
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, .5);
+    background: rgba(23, 43, 77, 0.45);
     z-index: 20;
   }
   .layout { flex-direction: column; }

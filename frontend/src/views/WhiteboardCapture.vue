@@ -2,6 +2,7 @@
 import { ref, onMounted, watch, onBeforeUnmount, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, request } from '../services/api.js'
+import { Play, Square, Wifi, WifiOff } from 'lucide-vue-next'
 
 const route    = useRoute()
 const router   = useRouter()
@@ -29,6 +30,21 @@ const pollingInProgress = ref(false)
 const error           = ref('')
 const uploadStep       = ref('')
 
+// Unique tab ID for claiming capture commands (persists across page reloads)
+const tabId = ref((() => {
+  const stored = sessionStorage.getItem('smartboard_tab_id')
+  if (stored) return stored
+  const id = 'tab-' + crypto.randomUUID()
+  sessionStorage.setItem('smartboard_tab_id', id)
+  return id
+})())
+
+// Device status (ESP32 armed session)
+const deviceStatus      = ref({ armed: false })
+const deviceStatusError = ref('')
+let deviceStatusPoll    = null
+const arming            = ref(false)
+
 // ---- FIX 1: these five were used in the code but never created ----
 const uploading       = ref(false)
 const uploadError     = ref('')
@@ -36,6 +52,13 @@ const finalizing      = ref(false)
 const isHolding       = ref(false)
 let capturePoll       = null
 // -------------------------------------------------------------------
+
+// Capture command polling state
+let captureCommandPoll = null
+const processingCommandId = ref(null)
+
+// Command polling interval (5 seconds)
+const CAPTURE_COMMAND_POLL_INTERVAL_MS = 5000
 
 const file            = ref(null)
 const preview         = ref('')
@@ -67,6 +90,23 @@ const processedCaptureIds = ref(new Set(JSON.parse(localStorage.getItem('smartbo
 const finalizeMsg     = ref('')
 const copiedId        = ref(null)
 
+// Session processing status (automatic processing after long press)
+const processingStatus    = ref({ status: 'idle' })
+let processingPoll      = null
+const retryingProcessing  = ref(false)
+
+// LCD status messages (for ESP32 display)
+const lcdStatusMessages = {
+  idle: 'READY - WAITING FOR BUTTON',
+  pending: 'PROCESSING IMAGES',
+  cleaning: 'CLEANING IMAGES',
+  ocr: 'PERFORMING OCR',
+  pdf: 'GENERATING PDF',
+  email: 'SENDING EMAIL',
+  completed: 'SESSION COMPLETED',
+  failed: 'PROCESSING FAILED'
+}
+
 async function loadAllSessions() {
   loadingSessions.value = true
   let all = [], url = '/sessions/'
@@ -83,6 +123,164 @@ async function loadAllSessions() {
 
 async function fetchSessionObj(id) {
   try { const s = await api.session(id); sessionObj.value = s } catch {}
+}
+
+async function fetchDeviceStatus() {
+  try {
+    const data = await api.cameraStatus()
+    deviceStatus.value = data || { armed: false }
+    deviceStatusError.value = ''
+  } catch {
+    deviceStatus.value = { armed: false }
+    deviceStatusError.value = 'Cannot reach device status endpoint'
+  }
+}
+
+function startDeviceStatusPoll() {
+  if (deviceStatusPoll) return
+  fetchDeviceStatus()
+  deviceStatusPoll = setInterval(fetchDeviceStatus, 5000)
+}
+
+function stopDeviceStatusPoll() {
+  if (deviceStatusPoll) { clearInterval(deviceStatusPoll); deviceStatusPoll = null }
+}
+
+async function fetchProcessingStatus(sessionId) {
+  try {
+    const data = await api.processingStatus(sessionId)
+    processingStatus.value = data || { status: 'idle' }
+  } catch {
+    processingStatus.value = { status: 'idle' }
+  }
+}
+
+function startProcessingStatusPoll(sessionId) {
+  if (processingPoll) return
+  fetchProcessingStatus(sessionId)
+  processingPoll = setInterval(() => fetchProcessingStatus(sessionId), 3000)
+}
+
+function stopProcessingStatusPoll() {
+  if (processingPoll) { clearInterval(processingPoll); processingPoll = null }
+}
+
+// ----------------------------------------------------------------
+// Capture command polling (ESP32 button -> Django -> browser camera)
+// ----------------------------------------------------------------
+
+async function fetchCaptureCommands() {
+  if (!selectedSession.value) return
+  try {
+    const data = await api.captureCommands('?status=pending&session=' + selectedSession.value)
+    const commands = Array.isArray(data) ? data : (data.commands || [])
+    for (const cmd of commands) {
+      if (!cmd || !cmd.command_id) continue
+      // Skip if already processing this command
+      if (processingCommandId.value && processingCommandId.value === cmd.command_id) continue
+      // Skip if command is already terminal
+      if (cmd.status !== 'pending' && cmd.status !== 'processing') continue
+      await processCaptureCommand(cmd)
+      break // process one command at a time
+    }
+  } catch {
+    // Silently ignore poll errors; next poll will retry
+  }
+}
+
+function startCaptureCommandPoll() {
+  if (captureCommandPoll) return
+  fetchCaptureCommands()
+  captureCommandPoll = setInterval(fetchCaptureCommands, CAPTURE_COMMAND_POLL_INTERVAL_MS)
+}
+
+function stopCaptureCommandPoll() {
+  if (captureCommandPoll) { clearInterval(captureCommandPoll); captureCommandPoll = null }
+}
+
+async function claimAndProcessCommand(command) {
+  const cid = command.command_id
+  if (!cid) return
+  processingCommandId.value = cid
+  try {
+    // Claim the command for this tab
+    await api.claimCaptureCommand(cid, tabId.value)
+
+    // Open camera and capture
+    await openCamera()
+    if (!cameraOpen.value) {
+      await api.failCaptureCommand(cid, 'Camera not available')
+      return
+    }
+
+    // Capture frame and upload with command_id + tab_id
+    await captureFrame(cid)
+
+    // Mark command complete (upload() already calls completeCaptureCommand on success)
+    // But if captureFrame returned without completing, do it here:
+    // (upload() handles completion internally after successful capture creation)
+
+  } catch (e) {
+    // Don't fail if another tab claimed it first
+    if (e && e.status === 409) {
+      processingCommandId.value = null
+      return
+    }
+    // Mark command as failed on capture/upload errors
+    try { await api.failCaptureCommand(cid, e?.message || 'Capture failed') } catch {}
+  } finally {
+    processingCommandId.value = null
+  }
+}
+
+async function processCaptureCommand(command) {
+  const cid = command.command_id
+  if (!cid) return
+  // Prevent concurrent processing of the same command
+  if (processingCommandId.value === cid) return
+  await claimAndProcessCommand(command)
+}
+
+async function retryProcessing() {
+  if (!selectedSession.value || retryingProcessing.value) return
+  retryingProcessing.value = true
+  try {
+    await api.retryProcessing(selectedSession.value)
+    await fetchProcessingStatus(selectedSession.value)
+    await fetchSessionObj(selectedSession.value)
+  } catch (e) {
+    uploadError.value = e?.message || 'Failed to retry processing'
+  } finally {
+    retryingProcessing.value = false
+  }
+}
+
+async function armSelectedSession() {
+  if (!selectedSession.value || arming.value) return
+  arming.value = true
+  try {
+    await api.armSession(selectedSession.value)
+    await fetchSessionObj(selectedSession.value)
+    await fetchDeviceStatus()
+  } catch (e) {
+    uploadError.value = e?.message || 'Failed to arm session'
+  } finally {
+    arming.value = false
+  }
+}
+
+async function disarmSelectedSession() {
+  if (!selectedSession.value || arming.value) return
+  arming.value = true
+  try {
+    await api.disarmSession(selectedSession.value)
+    await fetchSessionObj(selectedSession.value)
+    await fetchDeviceStatus()
+  } catch (e) {
+    uploadError.value = e?.message || 'Failed to disarm session'
+  } finally {
+    arming.value = false
+  }
 }
 
 function markProcessed(id) {
@@ -115,10 +313,9 @@ async function processCapture(c) {
       if (isMounted.value) ocrEngine.value[updated.id] = 'tesseract'
       await runOcr(updated)
     }
-    const text = extractedDrafts.value[updated.id]
+        const text = extractedDrafts.value[updated.id]
     if (text && String(text).trim()) {
       await api.updateCapture(updated.id, { extracted_text: text })
-      try { await api.generateCapturePdf(updated.id) } catch {}
     }
     markProcessed(c.id)
   } catch {}
@@ -177,10 +374,16 @@ async function openCamera() {
     return
   }
   try {
-    cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
+    // Request any available video device (works with laptop built-in
+    // camera and USB webcam alike; no hardcoded deviceId or facingMode)
+    cameraStream = await navigator.mediaDevices.getUserMedia({ video: true })
     cameraOpen.value = true
-    await (new Promise(resolve => setTimeout(resolve, 0)))
-    if (videoEl.value) videoEl.value.srcObject = cameraStream
+    if (videoEl.value) {
+      videoEl.value.srcObject = cameraStream
+      // Ensure the video starts playing; autoplay attribute alone may not
+      // trigger when srcObject is assigned after the element is mounted.
+      await videoEl.value.play()
+    }
   } catch (e) {
     cameraError.value = e && e.message ? e.message : 'Camera permission denied or unavailable.'
     stopCamera()
@@ -198,7 +401,7 @@ function stopCamera() {
 
 function cancelCamera() { stopCamera() }
 
-async function captureFrame() {
+async function captureFrame(commandId) {
   if (!videoEl.value) return
   const video = videoEl.value
   const canvas = document.createElement('canvas')
@@ -212,7 +415,7 @@ async function captureFrame() {
     file.value = f
     preview.value = URL.createObjectURL(f)
     stopCamera()
-    await upload()
+    await upload(commandId)
   }, 'image/jpeg', 0.92)
 }
 
@@ -269,50 +472,39 @@ async function waitForPendingCaptures() {
   }
 }
 
+
 async function finalizeFromSimulator() {
   if (!selectedSession.value || finalizing.value) return
+
   finalizing.value = true
-  await waitForPendingCaptures()
-  const successful = captures.value.filter(c => c.extracted_text && String(c.extracted_text).trim())
-  if (successful.length === 0) {
-    simulatorStatus.value = 'No captures with saved text. PDF not generated.'
-    simulatorStatusType.value = 'error'
-    finalizing.value = false
-    return
-  }
-  const failed = captures.value.filter(c => !c.extracted_text || !String(c.extracted_text).trim())
-  if (failed.length) {
-    const failedIds = failed.map(c => c.id).join(', ')
-    simulatorStatus.value = `Finalizing with ${successful.length} capture(s); ${failed.length} failed or skipped: ${failedIds}.`
-    simulatorStatusType.value = 'error'
-  } else {
-    simulatorStatus.value = `Finalizing ${successful.length} capture(s)...`
-    simulatorStatusType.value = 'info'
-  }
+
   try {
-    await api.generatePdf(selectedSession.value)
-    try {
-      await api.updateSession(selectedSession.value, { status: 'finalized' })
-      await fetchSessionObj(selectedSession.value)
-      if (failed.length) {
-        const failedIds = failed.map(c => c.id).join(', ')
-        simulatorStatus.value = `PDF generated from ${successful.length} capture(s). ${failed.length} failed or skipped: ${failedIds}.`
-        simulatorStatusType.value = 'warn'
-      } else {
-        simulatorStatus.value = 'Session finalized and PDF generated.'
-        simulatorStatusType.value = 'success'
-      }
-    } catch {
-      simulatorStatus.value = 'PDF was created but the session status was not updated.'
-      simulatorStatusType.value = 'warn'
+    await waitForPendingCaptures()
+
+    if (processingCaptureIds.value.size > 0) {
+      simulatorStatus.value = 'Some captures are still pending. Please try again.'
+      simulatorStatusType.value = 'error'
+      return
     }
+
+    await api.updateSession(selectedSession.value, {
+      status: 'processing'
+    })
+
+    await fetchSessionObj(selectedSession.value)
+
+    simulatorStatus.value =
+      'Capture ended. Session is ready for OCR review. No PDF has been generated.'
+    simulatorStatusType.value = 'success'
+
   } catch (e) {
-    simulatorStatus.value = e && e.message ? e.message : 'Finalization failed.'
+    simulatorStatus.value = e?.message || 'Failed to end session.'
     simulatorStatusType.value = 'error'
   } finally {
     finalizing.value = false
   }
 }
+
 
 function onSimulatorFile(e) {
   const f = e.target.files && e.target.files[0]
@@ -354,7 +546,7 @@ async function processAllSelected() {
   selectedFiles.value = []
 }
 
-async function upload() {
+async function upload(commandId) {
   if (!file.value) { uploadError.value = 'Please choose an image first.'; return }
   if (!selectedSession.value) { uploadError.value = 'Please select or start a session first.'; return }
   const sessionExists = sessions.value.some(s => String(s.id) === String(selectedSession.value))
@@ -368,7 +560,19 @@ async function upload() {
   uploading.value = true; uploadError.value = ''; uploadStep.value = 'Uploading...'
   try {
     const fd = new FormData(); fd.append('session', selectedSession.value); fd.append('image', file.value)
+    if (commandId) fd.append('command_id', commandId)
+    if (tabId.value) fd.append('tab_id', tabId.value)
     const created = await api.createCapture(fd)
+
+    // Mark the CaptureCommand as completed after successful image upload
+    if (commandId) {
+      try {
+        await api.completeCaptureCommand(commandId, created.id)
+      } catch (e) {
+        // Command may already be completed (idempotent) — not critical
+      }
+    }
+
     markProcessed(created.id)
     file.value = null; preview.value = ''
     await fetchCaptures(selectedSession.value, true)
@@ -412,15 +616,11 @@ async function upload() {
           uploadStep.value = ''
           return
         }
-        try {
-          await api.generatePdf(selectedSession.value)
-          uploadStep.value = 'Done'
-          setTimeout(() => { uploadStep.value = '' }, 1500)
-          finalizeMsg.value = 'Capture processed, text saved, and PDF generated.'
-        } catch (e) {
-          uploadError.value = e && e.message ? e.message : 'Text saved, but PDF generation failed'
-          uploadStep.value = ''
-        }
+        uploadStep.value = 'Done'
+        setTimeout(() => { uploadStep.value = '' }, 1500)
+
+        finalizeMsg.value =
+          'Capture processed and text saved. Please review the extracted text before generating the PDF.'
         await fetchCaptures(selectedSession.value, true)
       } else {
         // show the real OCR reason if there is one
@@ -431,6 +631,10 @@ async function upload() {
       }
     }
   } catch (e) {
+    // Mark command as failed if upload itself failed
+    if (commandId) {
+      try { await api.failCaptureCommand(commandId, e?.message || 'Upload failed') } catch {}
+    }
     const detail = e && e.message ? e.message : ''
     uploadError.value = detail || 'Upload failed. Check file type and session.'
     uploadStep.value = ''
@@ -443,6 +647,43 @@ async function saveExtracted(c) {
     ocrMsg.value[c.id] = 'Text saved successfully.'
     await fetchCaptures(selectedSession.value, true)
   } catch { uploadError.value = 'Failed to save extracted text' }
+}
+
+async function generateFinalPdf() {
+  if (!selectedSession.value || finalizing.value) return
+
+  if (!confirm('Save all reviewed text and generate the final session PDF?')) return
+
+  finalizing.value = true
+  finalizeMsg.value = ''
+  uploadError.value = ''
+
+  try {
+    // Save all reviewed text first
+    for (const c of captures.value) {
+      await api.updateCapture(c.id, {
+        extracted_text: extractedDrafts.value[c.id] || ''
+      })
+    }
+
+    // Generate one PDF for the entire session
+    const pdfData = await api.generatePdf(selectedSession.value)
+
+    // Mark the session finalized only after PDF succeeds
+    await api.updateSession(selectedSession.value, {
+      status: 'finalized'
+    })
+
+    await fetchSessionObj(selectedSession.value)
+    await fetchCaptures(selectedSession.value, true)
+
+    finalizeMsg.value = 'Session finalized and PDF generated successfully.'
+
+  } catch (e) {
+    uploadError.value = e?.message || 'Failed to generate final PDF.'
+  } finally {
+    finalizing.value = false
+  }
 }
 
 async function copyText(id) {
@@ -505,30 +746,30 @@ async function deleteCapture(c) {
   } catch { uploadError.value = 'Failed to delete capture' }
 }
 
-async function finalizeSession() {
+
+async function endSession() {
   if (!selectedSession.value) return
-  if (!confirm('Finalize this session and generate a PDF?')) return
-  finalizing.value = true; finalizeMsg.value = ''; uploadError.value = ''
+  if (!confirm('End this capture session and begin automatic processing?')) return
+
+  finalizing.value = true
+  finalizeMsg.value = ''
+  uploadError.value = ''
+
   try {
-    let pdfData
-    try {
-      pdfData = await api.generatePdf(selectedSession.value)
-    } catch (e) {
-      uploadError.value = e.status === 400 ? (e.message || 'Failed to generate PDF') : 'Failed to generate PDF'
-      return
-    }
-    try {
-      await api.updateSession(selectedSession.value, { status: 'finalized' })
-    } catch {
-      uploadError.value = 'Failed to finalize session'
-      return
-    }
+    // Use the device end-session endpoint which triggers automatic processing
+    await api.deviceEndSession()
+
     await fetchSessionObj(selectedSession.value)
-    let msg = 'Session finalized and PDF created.'
-    if (pdfData?.file) msg += ' <a href="' + pdfData.file + '" target="_blank" style="text-decoration:underline;color:var(--success);">View PDF</a>'
-    finalizeMsg.value = msg
-  } finally { finalizing.value = false }
+    await fetchDeviceStatus()
+
+    finalizeMsg.value = 'Capture session ended. Automatic processing started (cleaning, OCR, PDF, email).'
+  } catch (e) {
+    uploadError.value = e.message || 'Failed to end session'
+  } finally {
+    finalizing.value = false
+  }
 }
+
 
 // FIX 3: the 5-second timer used to only set a flag and never refresh anything.
 // Now it really reloads the captures so the status badges update.
@@ -540,10 +781,16 @@ watch(selectedSession, async (v) => {
     router.replace({ path: route.path, query: { ...route.query, session: v || undefined } })
   }
   if (capturePoll) { clearInterval(capturePoll); capturePoll = null }
+  stopProcessingStatusPoll()
+  stopCaptureCommandPoll()
   captures.value = []
   if (v) {
     await fetchSessionObj(v)
     await fetchCaptures(v)
+    await fetchDeviceStatus()
+    startDeviceStatusPoll()
+    startProcessingStatusPoll(v)
+    startCaptureCommandPoll()
     if (isMounted.value) finalizeMsg.value = ''
     if (!isMounted.value) return
     capturePoll = setInterval(async () => {
@@ -553,7 +800,7 @@ watch(selectedSession, async (v) => {
       finally { pollingInProgress.value = false }
     }, 5000)
   }
-  else { if (isMounted.value) { sessionObj.value = null; captures.value = [] } }
+  else { if (isMounted.value) { sessionObj.value = null; captures.value = []; stopDeviceStatusPoll(); stopProcessingStatusPoll(); stopCaptureCommandPoll() } }
 })
 
 onBeforeUnmount(() => {
@@ -561,6 +808,9 @@ onBeforeUnmount(() => {
   try { cancelHold() } catch (err) { console.error('[SmartBoard] unmount cleanup', err) }
   try { stopCamera() } catch (err) { console.error('[SmartBoard] unmount cleanup', err) }
   try { if (capturePoll) clearInterval(capturePoll) } catch (err) { console.error('[SmartBoard] unmount cleanup', err) }
+  try { stopDeviceStatusPoll() } catch (err) { console.error('[SmartBoard] unmount cleanup', err) }
+  try { stopProcessingStatusPoll() } catch (err) { console.error('[SmartBoard] unmount cleanup', err) }
+  try { stopCaptureCommandPoll() } catch (err) { console.error('[SmartBoard] unmount cleanup', err) }
 })
 onMounted(async () => {
   await loadAllSessions()
@@ -596,11 +846,47 @@ onMounted(async () => {
         <div v-if="sessionObj" style="display:flex; align-items:center; gap:.5rem;">
           <span :class="'badge badge-' + sessionObj.status">{{ sessionObj.status }}</span>
         </div>
+        <button
+          v-if="selectedSession && sessionObj && (sessionObj.status === 'draft' || sessionObj.status === 'processing') && !deviceStatus.armed"
+          class="btn btn-primary btn-sm"
+          @click="armSelectedSession"
+          :disabled="arming"
+          title="Arm this session for ESP32 capture"
+        >
+          <Play style="width:14px;height:14px;" />
+          <span v-if="arming" class="spinner" style="width:12px;height:12px;border-width:2px;"></span>
+          Start Capture
+        </button>
+        <button
+          v-else-if="selectedSession && sessionObj && sessionObj.status === 'capturing' && deviceStatus.armed"
+          class="btn btn-warning btn-sm"
+          @click="disarmSelectedSession"
+          :disabled="arming"
+          title="Disarm this session (stop ESP32 capture)"
+        >
+          <Square style="width:14px;height:14px;" />
+          <span v-if="arming" class="spinner" style="width:12px;height:12px;border-width:2px;"></span>
+          Stop Capture
+        </button>
       </div>
       <div style="display:flex; align-items:center; gap:.625rem; margin-top:.75rem;">
-        <span style="width:8px; height:8px; border-radius:50%; background:#475569; flex-shrink:0;"></span>
-        <span style="font-size:.8125rem; color:var(--muted);">ESP32-CAM hardware not connected — use manual upload below.</span>
+        <span
+          :style="{
+            width: '8px',
+            height: '8px',
+            borderRadius: '50%',
+            flexShrink: 0,
+            background: deviceStatus.armed ? '#22c55e' : '#475569'
+          }"
+        ></span>
+        <span style="font-size:.8125rem; color:var(--muted);">
+          {{ deviceStatus.armed
+              ? 'ESP32 armed – session ' + (deviceStatus.session_id || selectedSession) + ' ready for capture'
+              : 'ESP32 not armed – click Start Capture to arm the session'
+          }}
+        </span>
       </div>
+      <div v-if="deviceStatusError" class="alert alert-error" style="margin-top:.5rem; font-size:.8125rem;">{{ deviceStatusError }}</div>
     </div>
 
     <!-- Upload + Finalize -->
@@ -619,11 +905,11 @@ onMounted(async () => {
         <h2 style="font-size:.9375rem; margin:0;">Upload Image</h2>
         <button
           class="btn btn-primary btn-sm"
-          @click="finalizeSession"
-          :disabled="finalizing || (sessionObj && sessionObj.status === 'finalized')"
+          @click="endSession"
+          :disabled="finalizing || !sessionObj || sessionObj.status !== 'capturing'"
         >
           <span v-if="finalizing" class="spinner" style="width:13px;height:13px;border-width:2px;"></span>
-          {{ finalizing ? 'Finalizing…' : sessionObj && sessionObj.status === 'finalized' ? '✓ Session Finalized' : 'Finalize Session' }}
+          {{ finalizing ? 'Ending Session…' : 'End Session' }}
         </button>
       </div>
 
@@ -690,9 +976,13 @@ onMounted(async () => {
         >
           {{ isHolding ? 'Hold to finalize...' : 'Simulator button' }}
         </button>
-        <button class="btn btn-secondary btn-sm" @click="finalizeFromSimulator" :disabled="finalizing || uploading || !selectedSession">
-          End session and make PDF
-        </button>
+        <button
+  class="btn btn-secondary btn-sm"
+  @click="finalizeFromSimulator"
+  :disabled="finalizing || uploading || !selectedSession"
+>
+  {{ finalizing ? 'Ending session...' : 'End Session' }}
+</button>
       </div>
       <div v-if="isHolding" style="margin-top:.75rem;">
         <div style="height:6px; background:var(--border); border-radius:3px; overflow:hidden;">
@@ -843,6 +1133,68 @@ onMounted(async () => {
             </div>
           </div>
         </div>
+            </div>
+
+      <!-- Session Processing Status -->
+      <div v-if="sessionObj && (sessionObj.status === 'processing' || sessionObj.processing_status)" class="card mb-4">
+        <div class="section-title" style="margin-bottom:.75rem; display:flex; align-items:center; justify-content:space-between;">
+          Automatic Processing Status
+          <span v-if="processingStatus.status && processingStatus.status !== 'idle'" class="badge badge-processing" style="font-size:.75rem;">
+            {{ lcdStatusMessages[processingStatus.processing_status] || processingStatus.processing_status }}
+          </span>
+        </div>
+        
+        <div v-if="processingStatus.processing_status" style="display:flex; flex-direction:column; gap:.5rem;">
+          <div style="display:flex; align-items:center; gap:.75rem; flex-wrap:wrap;">
+            <div style="display:flex; align-items:center; gap:.5rem;">
+              <span :class="'status-indicator status-' + processingStatus.processing_status" style="width:10px; height:10px; border-radius:50%; background:var(--accent);"></span>
+              <span style="font-weight:500; text-transform:capitalize;">{{ processingStatus.processing_status }}</span>
+            </div>
+            <span v-if="processingStatus.processing_error" style="font-size:.75rem; color:var(--danger);">Error: {{ processingStatus.processing_error }}</span>
+          </div>
+          
+          <div v-if="processingStatus.processing_status === 'failed'" class="alert alert-error" style="margin-top:.5rem;">
+            <div><strong>Processing Failed</strong></div>
+            <div style="font-size:.8125rem; margin-top:.25rem;">{{ processingStatus.processing_error || 'Unknown error' }}</div>
+            <div style="margin-top:.5rem;">
+              <button class="btn btn-primary btn-sm" @click="retryProcessing" :disabled="retryingProcessing">
+                <span v-if="retryingProcessing" class="spinner" style="width:12px;height:12px;border-width:2px;"></span>
+                {{ retryingProcessing ? 'Retrying…' : 'Retry Processing' }}
+              </button>
+            </div>
+          </div>
+          
+          <div v-else-if="processingStatus.processing_status === 'completed'" class="alert alert-success" style="margin-top:.5rem;">
+            <div><strong>Processing Completed Successfully</strong></div>
+            <div style="font-size:.8125rem; margin-top:.25rem;">
+              PDF Generated: {{ processingStatus.pdf_generated ? 'Yes' : 'No' }} | 
+              Email Sent: {{ processingStatus.email_sent ? 'Yes' : 'No' }} | 
+              Retries: {{ processingStatus.retry_count || 0 }}
+            </div>
+          </div>
+          
+          <div v-else-if="processingStatus.processing_status !== 'idle'" class="alert alert-info" style="margin-top:.5rem;">
+            <div style="display:flex; align-items:center; gap:.5rem;">
+              <span class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
+              <span>Automatic processing in progress: {{ lcdStatusMessages[processingStatus.processing_status] || processingStatus.processing_status }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Generate final session PDF -->
+      <div
+        v-if="captures.length > 0 && sessionObj && sessionObj.status === 'processing'"
+        style="display:flex; justify-content:flex-end; margin-top:1rem;"
+      >
+        <button
+          class="btn btn-primary"
+          @click="generateFinalPdf"
+          :disabled="finalizing || processingCount > 0 || waitingCount > 0"
+        >
+          <span v-if="finalizing" class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
+          {{ finalizing ? 'Generating PDF…' : 'Generate Final PDF' }}
+        </button>
       </div>
     </div>
 

@@ -1,28 +1,48 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import Dashboard from '../views/Overview.vue'
 import Login from '../views/Login.vue'
+import RegisterStudent from '../views/RegisterStudent.vue'
+import RegisterTeacher from '../views/RegisterTeacher.vue'
+import StudentDashboard from '../views/StudentDashboard.vue'
+import TeacherDashboard from '../views/TeacherDashboard.vue'
+import AdminDashboard from '../views/AdminDashboard.vue'
+import TeacherApprovals from '../views/TeacherApprovals.vue'
 import Courses from '../views/Courses.vue'
 import LessonSessions from '../views/LessonSessions.vue'
 import SessionDetail from '../views/SessionDetail.vue'
 import WhiteboardCapture from '../views/WhiteboardCapture.vue'
 import PdfArchive from '../views/PdfArchive.vue'
 import AiAssistant from '../views/AiAssistant.vue'
+import PendingTeacher from '../views/PendingTeacher.vue'
+import RejectedTeacher from '../views/RejectedTeacher.vue'
 import Settings from '../views/Settings.vue'
 import HelpSupport from '../views/HelpSupport.vue'
 import { useAuth } from '../composables/useAuth.js'
 
+// meta.roles lists who may open a page. A page without meta.roles is open to
+// any logged-in user. This only improves navigation: the backend still
+// decides what each account can really see or change.
 const routes = [
   { path: '/', redirect: '/dashboard' },
   { path: '/login', component: Login },
-  { path: '/dashboard', component: Dashboard },
+  { path: '/register/student', component: RegisterStudent },
+  { path: '/register/teacher', component: RegisterTeacher },
+  // Role-specific dashboards
+  { path: '/dashboard', component: Dashboard, meta: { roles: ['admin', 'teacher'] } },
+  { path: '/student', component: StudentDashboard, meta: { roles: ['student'] } },
+  { path: '/teacher', component: TeacherDashboard, meta: { roles: ['teacher'] } },
+  { path: '/admin', component: AdminDashboard, meta: { roles: ['admin'] } },
+  { path: '/admin/teacher-approvals', component: TeacherApprovals, meta: { roles: ['admin'] } },
   { path: '/courses', component: Courses },
-  { path: '/sessions', component: LessonSessions },
-  { path: '/sessions/:id', component: SessionDetail },
-  { path: '/capture', component: WhiteboardCapture },
+  { path: '/sessions', component: LessonSessions, meta: { roles: ['admin', 'teacher'] } },
+  { path: '/sessions/:id', component: SessionDetail, meta: { roles: ['admin', 'teacher'] } },
+  { path: '/capture', component: WhiteboardCapture, meta: { roles: ['admin', 'teacher'] } },
   { path: '/archive', component: PdfArchive },
   { path: '/assistant', component: AiAssistant },
-  { path: '/settings', component: Settings },
+  { path: '/settings', component: Settings, meta: { roles: ['admin'] } },
   { path: '/help', component: HelpSupport },
+  { path: '/pending-approval', component: PendingTeacher },
+  { path: '/application-rejected', component: RejectedTeacher },
 ]
 
 const router = createRouter({ history: createWebHistory(), routes })
@@ -40,20 +60,47 @@ function isInternalRedirect(value) {
   return typeof value === 'string' && value.startsWith('/') && !value.startsWith('//') && value !== '/login'
 }
 
+const VALID_ROLES = new Set(['admin', 'teacher', 'student'])
+
+function rolePath(role, teacherApprovalStatus) {
+  if (VALID_ROLES.has(role)) {
+    if (role === 'admin') return '/admin'
+    if (role === 'teacher') return '/teacher'
+    if (role === 'student') return '/student'
+  }
+  // Authenticated but no approved role: route to informational pages
+  // for pending or rejected teachers, or fail safely to login.
+  if (teacherApprovalStatus === 'pending') return '/pending-approval'
+  if (teacherApprovalStatus === 'rejected') return '/application-rejected'
+  // Invalid, missing, or unknown role: safe fallback to login, never /dashboard.
+  return '/login'
+}
+
 router.beforeEach(async (to) => {
   await ensureHydrated()
-  const { isAuthenticated } = useAuth()
+  const { isAuthenticated, role, teacherApprovalStatus } = useAuth()
 
   if (to.path === '/login') {
     if (isAuthenticated.value) {
       const redirect = to.query.redirect
-      return isInternalRedirect(redirect) ? redirect : '/dashboard'
+      return isInternalRedirect(redirect) ? redirect : rolePath(role.value, teacherApprovalStatus.value)
     }
     return true
   }
 
   if (!isAuthenticated.value) {
     return { path: '/login', query: { redirect: to.fullPath } }
+  }
+
+  // Role guard: send users to their own role dashboard, block wrong-role access.
+  const allowedRoles = to.meta && to.meta.roles
+  if (allowedRoles && !allowedRoles.includes(role.value)) {
+    return rolePath(role.value, teacherApprovalStatus.value)
+  }
+
+  // Generic dashboard: redirect to the user's role-specific dashboard.
+  if (to.path === '/dashboard') {
+    return rolePath(role.value, teacherApprovalStatus.value)
   }
 
   return true

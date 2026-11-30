@@ -1,7 +1,7 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { Search, Plus, Edit2, Trash2 } from 'lucide-vue-next'
+import { Search, Plus, Edit2, Trash2, Play, Square } from 'lucide-vue-next'
 import { api, request } from '../services/api.js'
 
 const router = useRouter()
@@ -91,6 +91,20 @@ async function deleteSession(s) {
   } catch { error.value = 'Failed to delete session' }
 }
 
+async function armSession(s) {
+  try {
+    await api.armSession(s.id)
+    await fetchSessions()
+  } catch { error.value = 'Failed to arm session' }
+}
+
+async function disarmSession(s) {
+  try {
+    await api.disarmSession(s.id)
+    await fetchSessions()
+  } catch { error.value = 'Failed to disarm session' }
+}
+
 function goDetail(s) { router.push('/sessions/' + s.id) }
 function onFilter()  { fetchSessions() }
 
@@ -173,6 +187,23 @@ onMounted(async () => { await loadAllCourses(); await fetchSessions() })
               <td style="color:var(--muted);">{{ s.pdf_count }}</td>
               <td style="text-align:right;" @click.stop>
                 <div style="display:inline-flex; align-items:center; gap:.25rem;">
+                  <button
+                    v-if="s.status === 'draft' || s.status === 'processing'"
+                    class="btn btn-ghost"
+                    @click="armSession(s)"
+                    title="Start Capture (Arm Session)"
+                  >
+                    <Play style="width:15px;height:15px;" />
+                  </button>
+                  <button
+                    v-else-if="s.status === 'capturing'"
+                    class="btn btn-ghost"
+                    @click="disarmSession(s)"
+                    title="Stop Capture (Disarm Session)"
+                    style="color:var(--warning);"
+                  >
+                    <Square style="width:15px;height:15px;" />
+                  </button>
                   <button class="btn btn-ghost" @click="openEdit(s)" title="Edit"><Edit2 style="width:15px;height:15px;" /></button>
                   <button class="btn btn-ghost" @click="deleteSession(s)" title="Delete" style="color:var(--danger);"><Trash2 style="width:15px;height:15px;" /></button>
                 </div>

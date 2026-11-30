@@ -31,3 +31,6 @@ backend/scripts/output/
 testset/
 
 backend/media/
+
+# Firmware secrets (contains Wi-Fi credentials and device tokens)
+firmware/esp32cam/WhiteboardButton/secrets.h

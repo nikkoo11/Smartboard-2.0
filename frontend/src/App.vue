@@ -2,10 +2,10 @@
   <div class="layout">
 
     <!-- Mobile backdrop: tap outside the menu to close it -->
-    <div v-if="open && !isLogin" class="sidebar-backdrop" @click="open = false" />
+    <div v-if="open && !isPublic" class="sidebar-backdrop" @click="open = false" />
 
     <!-- Menu toggle (phones and small windows) -->
-    <button v-if="!isLogin" class="menu-toggle" @click="open = !open" aria-label="Toggle navigation">
+    <button v-if="!isPublic" class="menu-toggle" @click="open = !open" aria-label="Toggle navigation">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <g v-if="open">
           <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
@@ -18,7 +18,7 @@
     </button>
 
     <!-- Sidebar -->
-    <nav v-if="!isLogin" class="sidebar" :class="{ open }">
+    <nav v-if="!isPublic" class="sidebar" :class="{ open }">
 
       <div class="sidebar-brand">
         <div class="sidebar-brand-icon">
@@ -31,21 +31,25 @@
       </div>
 
       <span class="sidebar-section">Main</span>
-      <router-link to="/dashboard" @click="open = false">
+      <router-link to="/dashboard" v-if="isAdmin || isTeacher" @click="open = false">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
         Dashboard
       </router-link>
+      <router-link v-if="isAdmin" to="/admin/teacher-approvals" @click="open = false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M5 9v2c0 1 1 2 2 2h4M19 9v2c0 1 1 2 2 2h-4M9 17c1 1 2 2 3 2s2-1 3-2s-2-3-3-3s-3 1-3 3z"/></svg>
+        Teacher Approvals
+      </router-link>
       <router-link to="/courses" @click="open = false">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-        Courses
+        My Subjects
       </router-link>
-      <router-link to="/sessions" @click="open = false">
+      <router-link v-if="isAdmin || isTeacher" to="/sessions" @click="open = false">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
         Lesson Sessions
       </router-link>
 
       <span class="sidebar-section">Capture</span>
-      <router-link to="/capture" @click="open = false">
+      <router-link v-if="isAdmin || isTeacher" to="/capture" @click="open = false">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
         Whiteboard Capture
       </router-link>
@@ -59,7 +63,7 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
         AI Assistant
       </router-link>
-      <router-link to="/settings" @click="open = false">
+      <router-link v-if="isAdmin" to="/settings" @click="open = false">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         Settings
       </router-link>
@@ -67,6 +71,24 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
         Help &amp; Support
       </router-link>
+
+      <button
+        v-if="isAuthenticated"
+        class="sidebar-btn"
+        type="button"
+        @click="notificationPanelOpen = !notificationPanelOpen"
+        :aria-label="`Notifications (${unreadCount} unread)`"
+      >
+        <Bell style="width:17px;height:17px;" />
+        <span style="margin-left:.25rem;">Notifications</span>
+        <span
+          v-if="unreadCount > 0"
+          class="badge"
+          style="background:var(--danger); color:var(--on-accent); font-size:.6875rem; padding:.125rem .5rem; margin-left:.25rem;"
+        >
+          {{ unreadCount }}
+        </span>
+      </button>
 
       <!-- Footer: account and theme -->
       <div class="sidebar-footer">
@@ -103,19 +125,42 @@
       <router-view />
     </main>
 
+    <!-- Notification panel -->
+    <NotificationPanel
+      v-if="isAuthenticated"
+      :open="notificationPanelOpen"
+      @close="notificationPanelOpen = false"
+      @mark-all-read="fetchUnreadCount"
+    />
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuth } from './composables/useAuth.js'
+import { api } from './services/api.js'
+import { Bell } from 'lucide-vue-next'
+import NotificationPanel from './components/NotificationPanel.vue'
 const open = ref(false)
 const route = useRoute()
 const router = useRouter()
-const isLogin = computed(() => route.path === '/login')
-const { isAuthenticated, user, loading, logout } = useAuth()
+const isPublic = computed(() => ['/login', '/register/student', '/register/teacher', '/pending-approval', '/application-rejected'].includes(route.path))
+const { isAuthenticated, user, loading, logout, isAdmin, isTeacher } = useAuth()
 const authError = ref('')
+const unreadCount = ref(0)
+const notificationPanelOpen = ref(false)
+
+async function fetchUnreadCount() {
+  if (!isAuthenticated.value) return
+  try {
+    const data = await api.notificationUnreadCount()
+    unreadCount.value = data && typeof data.unread_count === 'number' ? data.unread_count : 0
+  } catch {
+    unreadCount.value = 0
+  }
+}
+
 async function handleLogout() {
   if (loading.value) return
   authError.value = ''
@@ -124,14 +169,16 @@ async function handleLogout() {
   } catch (e) {
     authError.value = e && e.message ? e.message : 'Logout failed.'
   } finally {
+    unreadCount.value = 0
+    notificationPanelOpen.value = false
     router.push('/login')
   }
 }
 
-// Theme: dark (chalkboard) is the default, light (whiteboard) is optional.
+// Theme: light (white) is the default, dark (chalkboard) is optional.
 // The choice is remembered in this browser only.
 const THEME_KEY = 'smartboard_theme'
-const theme = ref('dark')
+const theme = ref('light')
 function applyTheme(t) {
   theme.value = t
   document.documentElement.setAttribute('data-theme', t)
@@ -142,8 +189,18 @@ function toggleTheme() {
   try { localStorage.setItem(THEME_KEY, next) } catch {}
 }
 onMounted(() => {
-  let saved = 'dark'
-  try { saved = localStorage.getItem(THEME_KEY) || 'dark' } catch {}
+  let saved = 'light'
+  try { saved = localStorage.getItem(THEME_KEY) || 'light' } catch {}
   applyTheme(saved === 'light' ? 'light' : 'dark')
+  fetchUnreadCount()
+})
+
+watch(isAuthenticated, (isAuth) => {
+  if (isAuth) {
+    fetchUnreadCount()
+  } else {
+    unreadCount.value = 0
+    notificationPanelOpen.value = false
+  }
 })
 </script>

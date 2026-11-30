@@ -1,28 +1,48 @@
-from rest_framework import viewsets, filters, status
-from rest_framework.decorators import action, api_view, permission_classes, parser_classes
+from rest_framework import viewsets, filters, status, mixins
+from rest_framework.decorators import action, api_view, permission_classes, parser_classes, throttle_classes
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.throttling import AnonRateThrottle
+from .throttling import (
+    DeviceStatusThrottle,
+    DeviceProcessingThrottle,
+    DeviceCaptureRequestThrottle,
+    DeviceCaptureUploadThrottle,
+    DeviceEndSessionThrottle,
+    DeviceFinalizeThrottle,
+    DeviceRetryThrottle,
+    DeviceInfoThrottle,
+)
 from django_filters.rest_framework import DjangoFilterBackend
 from django.core.files.base import ContentFile
 from django.conf import settings
 from django.utils import timezone
 from django.contrib.auth import authenticate, login as django_login, logout as django_logout
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.contrib.auth.decorators import login_required
 from datetime import timedelta
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
-from django.http import JsonResponse
+from django.http import FileResponse, JsonResponse
 from django.db import transaction
+from django.db.models import F, Q
 import logging
 import os
 import time
 import cv2
-from .models import Course, CourseMeeting, LessonSession, Capture, PdfDocument, CameraState
+from .models import Course, CourseMeeting, LessonSession, Capture, PdfDocument, CameraState, CaptureCommand, ProcessingTask, StudentProfile, TeacherProfile, Notification, SectionEnrollmentCode
 from .serializers import (CourseSerializer, CourseMeetingSerializer, LessonSessionSerializer,
-                          CaptureSerializer, PdfDocumentSerializer)
+                          CaptureSerializer, PdfDocumentSerializer, NotificationSerializer)
 from .pdf_service import build_session_pdf, build_capture_pdf
 from .ocr_service import run_ocr, run_gemini_ocr
 from .cleaning_service import clean_for_ocr, clean_board_image, find_text_region
+from .processing_service import process_session_automatically, retry_session_processing, SessionProcessingError
+from .tasks import enqueue_process_session, enqueue_retry_session
+from rest_framework.exceptions import PermissionDenied
+from .permissions import (IsAdminRole, IsAdminOrReadOnly, IsAdminOrTeacherRole,
+                          OwnedQuerysetMixin, can_access_session, role_of, is_admin, is_student)
 
 logger = logging.getLogger(__name__)
 
@@ -131,19 +151,27 @@ def _validate_jpeg_upload(file_obj):
 class CourseViewSet(viewsets.ModelViewSet):
     queryset = Course.objects.all().order_by('code')
     serializer_class = CourseSerializer
+    permission_classes = [IsAdminOrReadOnly]
     filter_backends = [filters.SearchFilter]
     search_fields = ['name', 'code', 'section']
 
 class CourseMeetingViewSet(viewsets.ModelViewSet):
     queryset = CourseMeeting.objects.select_related('course').order_by('course', 'weekday', 'start_time')
     serializer_class = CourseMeetingSerializer
+    permission_classes = [IsAdminOrReadOnly]
     filter_backends = [DjangoFilterBackend]
     filterset_fields = ['course']
 
 
-class LessonSessionViewSet(viewsets.ModelViewSet):
+class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
     queryset = LessonSession.objects.select_related('course').order_by('-date', '-created_at')
     serializer_class = LessonSessionSerializer
+    permission_classes = [IsAuthenticated]
+    owner_lookup = 'owner'
+ 
+    def perform_create(self, serializer):
+        # The owner is always the logged-in user, never a value from the browser.
+        serializer.save(owner=self.request.user)
     filter_backends = [filters.SearchFilter, DjangoFilterBackend]
     search_fields = ['title', 'notes']
     filterset_fields = ['course', 'status']
@@ -196,6 +224,11 @@ class LessonSessionViewSet(viewsets.ModelViewSet):
             course=course, status__in=LessonSession.OPEN_STATUSES
         ).order_by('-date', '-created_at').first()
         if existing is not None:
+            if not can_access_session(request.user, existing):
+                return Response(
+                    {'detail': 'An open session already exists for this class. '
+                               'Ask an admin or its owner to finalize it.'},
+                    status=status.HTTP_409_CONFLICT)
             if existing.date == today:
                 return Response(self.get_serializer(existing).data, status=status.HTTP_200_OK)
             return Response({
@@ -210,6 +243,7 @@ class LessonSessionViewSet(viewsets.ModelViewSet):
             date=today,
             status='draft',
             started_at=now,
+            owner=request.user,
         )
         return Response(self.get_serializer(session).data, status=status.HTTP_201_CREATED)
 
@@ -281,9 +315,87 @@ class LessonSessionViewSet(viewsets.ModelViewSet):
         return Response({'id': session.id, 'status': session.status, 'armed': False})
 
 
-class CaptureViewSet(viewsets.ModelViewSet):
+class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
     queryset = Capture.objects.select_related('session').order_by('-created_at')
     serializer_class = CaptureSerializer
+    permission_classes = [IsAuthenticated]
+    owner_lookup = 'session__owner'
+
+    def _check_session_access(self, serializer):
+        session = serializer.validated_data.get('session')
+        if session is not None and not can_access_session(self.request.user, session):
+            raise PermissionDenied('You do not have access to this session.')
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        command_id = serializer.validated_data.get('command_id')
+        tab_id = serializer.validated_data.get('tab_id')
+
+        if command_id is not None:
+            with transaction.atomic():
+                try:
+                    command = CaptureCommand.objects.select_for_update().get(pk=command_id)
+                except CaptureCommand.DoesNotExist:
+                    return Response({'detail': 'Command not found.'},
+                                    status=status.HTTP_404_NOT_FOUND)
+
+                session = serializer.validated_data.get('session')
+                if command.session_id != session.pk:
+                    return Response({'detail': 'Command does not belong to this session.'},
+                                    status=status.HTTP_400_BAD_REQUEST)
+
+                if command.claimed_by and command.claimed_by != tab_id:
+                    return Response({'detail': 'Command claimed by another tab.'},
+                                    status=status.HTTP_403_FORBIDDEN)
+
+                if command.status == 'completed':
+                    existing = Capture.objects.filter(capture_command_id=command_id).first()
+                    if existing:
+                        return Response(self.get_serializer(existing).data, status=status.HTTP_200_OK)
+                    return Response({'detail': 'Command already completed but no capture found.'},
+                                    status=status.HTTP_409_CONFLICT)
+
+                # Idempotent retry: existing Capture already linked to this command
+                existing = Capture.objects.filter(capture_command_id=command_id).first()
+                if existing:
+                    # Mark command completed if not already (recovery for lost
+                    # acknowledgment after successful upload)
+                    if command.status != 'completed':
+                        command.status = 'completed'
+                        command.save(update_fields=['status'])
+                    return Response(self.get_serializer(existing).data, status=status.HTTP_200_OK)
+
+                # Claim if pending
+                if command.status == 'pending':
+                    command.status = 'processing'
+                    command.claimed_by = tab_id
+                    command.claimed_at = timezone.now()
+                    command.claim_expires_at = timezone.now() + timedelta(minutes=5)
+                    command.save(update_fields=['status', 'claimed_by', 'claimed_at', 'claim_expires_at'])
+
+        # Capture creation (atomic for both command-based and manual uploads)
+        with transaction.atomic():
+            self.perform_create(serializer)
+        headers = self.get_success_headers(serializer.data)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+
+    def perform_create(self, serializer):
+        self._check_session_access(serializer)
+        capture = serializer.save()
+
+        # Link Capture to its originating CaptureCommand for idempotency
+        command_id = serializer.validated_data.get('command_id')
+        if command_id:
+            try:
+                command = CaptureCommand.objects.get(pk=command_id)
+                capture.capture_command = command
+                capture.save(update_fields=['capture_command'])
+            except CaptureCommand.DoesNotExist:
+                pass
+
+        return capture
     filter_backends = [DjangoFilterBackend]
     filterset_fields = ['session']
 
@@ -509,12 +621,68 @@ class CaptureViewSet(viewsets.ModelViewSet):
         capture.save()
         return Response(payload, status=status.HTTP_200_OK)
 
-class PdfDocumentViewSet(viewsets.ModelViewSet):
+class PdfDocumentViewSet(OwnedQuerysetMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
+                         mixins.DestroyModelMixin, viewsets.GenericViewSet):
+    """PDFs are only created by the generate-pdf actions, never by hand.
+
+    Admins see all PDFs. Teachers see PDFs from their own sessions.
+    Students see only PDFs from sessions belonging to their enrolled
+    cohort (matching year_level and section on the student's profile
+    and the session's course). Students with incomplete enrollment
+    information see none.
+    """
     queryset = PdfDocument.objects.select_related('session', 'session__course').order_by('-created_at')
     serializer_class = PdfDocumentSerializer
+    owner_lookup = 'session__owner'
+
+    def get_queryset(self):
+        qs = PdfDocument.objects.select_related('session', 'session__course').order_by('-created_at')
+        user = self.request.user
+        if not (user and user.is_authenticated):
+            return qs.none()
+        if is_admin(user):
+            return qs
+        profile = getattr(user, 'student_profile', None)
+        if profile:
+            # Student: only PDFs from their enrolled course.
+            if profile.course_id is None:
+                return qs.none()
+            return qs.filter(session__course=profile.course)
+        # Teacher (or other authenticated user): existing owner-based filtering
+        return qs.filter(session__owner=user)
+
+    def get_permissions(self):
+        if self.action == 'destroy':
+            return [IsAdminRole()]
+        return [IsAuthenticated()]
     filter_backends = [filters.SearchFilter, DjangoFilterBackend]
     search_fields = ['session__title', 'session__course__name']
     filterset_fields = ['session']
+
+    @action(detail=True, methods=['get'], url_path='download')
+    def download(self, request, pk=None):
+        """Serve the PDF file through an authorized endpoint.
+
+        Uses the same filtered queryset as the list/retrieve endpoints,
+        so authorization is enforced: students only see their enrolled
+        cohort, teachers only their own sessions, admins everything.
+        Anonymous users receive 403.
+
+        Query param ?download=1 triggers attachment disposition;
+        otherwise the PDF is served inline for viewing.
+        """
+        pdf = self.get_object()
+        file_path = pdf.file.path
+        as_attachment = request.query_params.get('download', '0') == '1'
+        response = FileResponse(
+            open(file_path, 'rb'),
+            content_type='application/pdf',
+            as_attachment=as_attachment,
+        )
+        filename = pdf.file.name.split('/')[-1]
+        disposition = 'attachment' if as_attachment else 'inline'
+        response['Content-Disposition'] = '%s; filename="%s"' % (disposition, filename)
+        return response
 
 
 # ------------------------------------------------------------ device endpoints
@@ -522,29 +690,50 @@ class PdfDocumentViewSet(viewsets.ModelViewSet):
 
 @api_view(['GET'])
 @permission_classes([AllowAny])
+@throttle_classes([DeviceStatusThrottle])
 def device_status(request):
     """Camera polls this to learn whether (and which) session is armed."""
     if not _device_token_ok(request):
         return _device_forbidden()
     state = _get_camera_state()
+    # Record device last_seen whenever the ESP32 polls device status.
+    state.last_seen = timezone.now()
+    state.save(update_fields=['last_seen'])
     session = _armed_session(state)
     if session is None:
-        return Response({'armed': False})
+        # Check if there's a session that was recently armed but is now processing/finalized
+        # This allows the ESP32 to detect when processing completes
+        return Response({
+            'armed': False,
+            'session_status': 'idle',
+        })
+    # Age of the oldest pending CaptureCommand for this session (null if none).
+    oldest_pending = CaptureCommand.objects.filter(
+        session=session, status='pending'
+    ).order_by('created_at').first()
+    pending_command_age_seconds = None
+    if oldest_pending:
+        pending_command_age_seconds = int((timezone.now() - oldest_pending.created_at).total_seconds())
     return Response({
         'armed': True,
         'session_id': session.id,
         'session_title': session.title,
+        'session_status': session.status,
         'expires_at': state.expires_at,
+        'capture_count': session.captures.count(),
+        'pending_command_age_seconds': pending_command_age_seconds,
     })
 
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
 @parser_classes([MultiPartParser, FormParser])
+@throttle_classes([DeviceCaptureUploadThrottle])
 def device_capture(request):
     """Receive a JPEG from the camera and attach it to the armed session.
 
     The session is resolved server-side; the camera never sends a session id.
+    Only accepts captures when the session is actively capturing.
     """
     if not _device_token_ok(request):
         return _device_forbidden()
@@ -553,6 +742,12 @@ def device_capture(request):
     if session is None:
         return Response({'detail': 'No session is armed.'},
                         status=status.HTTP_409_CONFLICT)
+    # Reject captures if session is not in capturing state
+    if session.status != 'capturing':
+        return Response({
+            'detail': 'Session is not in capturing state.',
+            'session_status': session.status,
+        }, status=status.HTTP_409_CONFLICT)
     file_obj = request.FILES.get('image')
     ok, error = _validate_jpeg_upload(file_obj)
     if not ok:
@@ -568,8 +763,9 @@ def device_capture(request):
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([DeviceEndSessionThrottle])
 def device_end_session(request):
-    """Long-press on the camera ends the armed session (capturing -> processing)."""
+    """Long-press on the camera ends the armed session and triggers automatic processing."""
     if not _device_token_ok(request):
         return _device_forbidden()
     state = _get_camera_state()
@@ -577,20 +773,312 @@ def device_end_session(request):
     if session is None:
         return Response({'detail': 'No session is armed.'},
                         status=status.HTTP_409_CONFLICT)
+    # Only allow ending if session is actively capturing
+    if session.status != 'capturing':
+        return Response({
+            'detail': 'Session cannot be ended from current state.',
+            'session_status': session.status,
+        }, status=status.HTTP_409_CONFLICT)
     _clear_camera_state(state)
-    if session.status == 'capturing':
-        session.status = 'processing'
-        session.save(update_fields=['status'])
+    session.status = 'processing'
+    session.ended_at = timezone.now()
+    session.processing_status = 'pending'
+    session.processing_error = ''
+    session.processing_started_at = timezone.now()
+    session.retry_count = 0
+    session.save(update_fields=['status', 'ended_at', 'processing_status', 'processing_error', 'processing_started_at', 'retry_count'])
+    
+    # Enqueue background processing task
+    enqueue_process_session(session.id)
+    
     return Response({
         'ended': True,
         'session_id': session.id,
         'status': session.status,
+        'processing_status': session.processing_status,
         'capture_count': session.captures.count(),
     })
 
 
+# ---------------------------------------------------------------- capture commands (device + teacher)
+
+
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([DeviceCaptureRequestThrottle])
+def device_capture_request(request):
+    """ESP32 short press: create a pending CaptureCommand for the armed session.
+
+    The ESP32 never uploads image bytes. It only signals intent.
+    """
+    if not _device_token_ok(request):
+        return _device_forbidden()
+    state = _get_camera_state()
+    session = _armed_session(state)
+    if session is None:
+        return Response({'detail': 'No session is armed.'},
+                        status=status.HTTP_409_CONFLICT)
+    if session.status != 'capturing':
+        return Response({
+            'detail': 'Session is not in capturing state.',
+            'session_status': session.status,
+        }, status=status.HTTP_409_CONFLICT)
+
+    # Deduplicate: do not create a new command while an unresolved one exists.
+    # Lock the session row first to serialize concurrent requests and prevent
+    # a race where multiple threads all see "no existing command" simultaneously.
+    with transaction.atomic():
+        session = LessonSession.objects.select_for_update().get(pk=session.pk)
+        existing = (CaptureCommand.objects
+                    .select_for_update()
+                    .filter(session=session)
+                    .filter(status__in=['pending', 'processing'])
+                    .order_by('created_at')
+                    .first())
+        if existing:
+            return Response({
+                'command_id': str(existing.id),
+                'session_id': session.id,
+                'status': existing.status,
+                'detail': 'Unresolved command already exists.',
+            }, status=status.HTTP_200_OK)
+
+        command = CaptureCommand.objects.create(session=session, status='pending')
+        return Response({
+            'command_id': str(command.id),
+            'session_id': session.id,
+            'status': command.status,
+        }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def device_capture_commands(request):
+    """Teacher lists pending capture commands for armed session(s).
+
+    Only the session owner may list commands. Returns commands with
+    status=pending by default; ?status=all returns all statuses.
+    When status=pending, also returns processing commands whose
+    claim_expires_at has passed (reclaimable by another tab).
+    """
+    user = request.user
+    status_filter = request.query_params.get('status', 'pending')
+    session_id = request.query_params.get('session')
+
+    qs = CaptureCommand.objects.select_related('session').filter(
+        session__owner=user)
+
+    if session_id:
+        qs = qs.filter(session_id=session_id)
+
+    if status_filter == 'pending':
+        # Return pending commands plus processing commands with expired leases
+        qs = qs.filter(
+            Q(status='pending') |
+            Q(status='processing', claim_expires_at__lte=timezone.now())
+        )
+    elif status_filter != 'all':
+        qs = qs.filter(status=status_filter)
+
+    qs = qs.order_by('created_at')
+    data = [{
+        'command_id': str(c.id),
+        'session_id': c.session_id,
+        'session_title': c.session.title,
+        'status': c.status,
+        'created_at': c.created_at.isoformat(),
+        'claimed_by': c.claimed_by,
+        'error_message': c.error_message,
+    } for c in qs]
+    return Response({'commands': data, 'count': len(data)})
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def device_capture_command_claim(request, command_id):
+    """Atomically claim a pending capture command for this browser tab.
+
+    Uses select_for_update() inside a transaction to ensure only one tab
+    can claim a command at a time. Expired claims (claim_expires_at in the
+    past) are reclaimable.
+    """
+    user = request.user
+    tab_id = request.data.get('tab_id') or request.headers.get('X-Tab-Id')
+    if not tab_id:
+        return Response({'detail': 'tab_id is required.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        with transaction.atomic():
+            command = (CaptureCommand.objects
+                       .select_for_update()
+                       .get(pk=command_id))
+    except CaptureCommand.DoesNotExist:
+        return Response({'detail': 'Command not found.'},
+                        status=status.HTTP_404_NOT_FOUND)
+
+    # Session ownership check
+    if command.session.owner_id != user.pk:
+        return Response({'detail': 'Not your session.'},
+                        status=status.HTTP_403_FORBIDDEN)
+
+    # Session must still be active (not finalized)
+    if command.session.status == 'finalized':
+        return Response({
+            'detail': 'Session is finalized; command cancelled.',
+            'command_id': str(command.id),
+        }, status=status.HTTP_409_CONFLICT)
+
+    # Already terminal?
+    if command.status in ('completed', 'failed'):
+        return Response({
+            'detail': 'Command already terminal: %s' % command.status,
+            'command_id': str(command.id),
+            'status': command.status,
+        }, status=status.HTTP_409_CONFLICT)
+
+    # Reclaimable if claim expired
+    if (command.status == 'processing' and
+            command.claim_expires_at and
+            command.claim_expires_at <= timezone.now()):
+        # Expired: allow reclamation
+        pass
+    elif command.status == 'processing':
+        # Currently held by another tab (or this one)
+        return Response({
+            'detail': 'Command already claimed by another tab.',
+            'command_id': str(command.id),
+            'claimed_by': command.claimed_by,
+        }, status=status.HTTP_409_CONFLICT)
+
+    # Claim it
+    command.status = 'processing'
+    command.claimed_by = tab_id
+    command.claimed_at = timezone.now()
+    command.claim_expires_at = timezone.now() + timedelta(minutes=5)
+    command.save(update_fields=[
+        'status', 'claimed_by', 'claimed_at', 'claim_expires_at'])
+
+    return Response({
+        'command_id': str(command.id),
+        'status': command.status,
+        'session_id': command.session_id,
+        'claimed_by': command.claimed_by,
+        'claim_expires_at': command.claim_expires_at.isoformat(),
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def device_capture_command_complete(request, command_id):
+    """Mark a claimed command as completed, linking it to the saved Capture.
+
+    Idempotent: if already completed, returns success without changes.
+    Uses capture_command FK on Capture to prevent duplicate uploads.
+    """
+    user = request.user
+    capture_id = request.data.get('capture_id')
+    if not capture_id:
+        return Response({'detail': 'capture_id is required.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        with transaction.atomic():
+            command = (CaptureCommand.objects
+                       .select_for_update()
+                       .get(pk=command_id))
+    except CaptureCommand.DoesNotExist:
+        return Response({'detail': 'Command not found.'},
+                        status=status.HTTP_404_NOT_FOUND)
+
+    if command.session.owner_id != user.pk:
+        return Response({'detail': 'Not your session.'},
+                        status=status.HTTP_403_FORBIDDEN)
+
+    # Idempotent: already completed
+    if command.status == 'completed':
+        return Response({
+            'command_id': str(command.id),
+            'status': 'completed',
+            'capture_id': str(command.capture_record.id) if command.capture_record else None,
+            'detail': 'Already completed.',
+        }, status=status.HTTP_200_OK)
+
+    # Verify the Capture exists, belongs to this session, and is not already
+    # linked to a different command (duplicate prevention).
+    try:
+        capture = Capture.objects.select_for_update().get(pk=capture_id)
+    except Capture.DoesNotExist:
+        return Response({'detail': 'Capture not found.'},
+                        status=status.HTTP_404_NOT_FOUND)
+
+    if capture.session_id != command.session_id:
+        return Response({'detail': 'Capture does not belong to this session.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    if capture.capture_command_id and capture.capture_command_id != command.pk:
+        return Response({
+            'detail': 'Capture already linked to another command.',
+            'command_id': str(command.id),
+        }, status=status.HTTP_400_BAD_REQUEST)
+
+    # Complete the command and link it via Capture.capture_command FK
+    command.status = 'completed'
+    command.save(update_fields=['status'])
+    capture.capture_command = command
+    capture.save(update_fields=['capture_command'])
+
+    return Response({
+        'command_id': str(command.id),
+        'status': 'completed',
+        'capture_id': str(capture.id),
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def device_capture_command_fail(request, command_id):
+    """Mark a command as failed with an error message.
+
+    Commands can be retried later (frontend creates a new command or
+    re-queues). Never silently discard.
+    """
+    user = request.user
+    error_message = request.data.get('error_message', '')
+
+    try:
+        with transaction.atomic():
+            command = (CaptureCommand.objects
+                       .select_for_update()
+                       .get(pk=command_id))
+    except CaptureCommand.DoesNotExist:
+        return Response({'detail': 'Command not found.'},
+                        status=status.HTTP_404_NOT_FOUND)
+
+    if command.session.owner_id != user.pk:
+        return Response({'detail': 'Not your session.'},
+                        status=status.HTTP_403_FORBIDDEN)
+
+    if command.status in ('completed', 'failed'):
+        return Response({
+            'detail': 'Command already terminal: %s' % command.status,
+            'command_id': str(command.id),
+        }, status=status.HTTP_409_CONFLICT)
+
+    command.status = 'failed'
+    command.error_message = error_message or 'Unknown failure.'
+    command.save(update_fields=['status', 'error_message'])
+
+    return Response({
+        'command_id': str(command.id),
+        'status': 'failed',
+        'error_message': command.error_message,
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+@throttle_classes([DeviceFinalizeThrottle])
 def device_finalize(request):
     """Long-press finalization: generate one cumulative session PDF."""
     if not _device_token_ok(request):
@@ -624,6 +1112,126 @@ def device_finalize(request):
     return Response({'finalized': True, 'pdf': serializer.data, 'session_id': session.id, 'status': locked_session.status}, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
 
+@api_view(['POST'])
+@permission_classes([AllowAny])
+@throttle_classes([DeviceRetryThrottle])
+def device_retry_processing(request):
+    """Retry automatic processing for a failed session (device-initiated)."""
+    if not _device_token_ok(request):
+        return _device_forbidden()
+    state = _get_camera_state()
+    session = _armed_session(state)
+    if session is None:
+        # Allow retry by session_id in request body for failed sessions
+        session_id = request.data.get('session_id')
+        if not session_id:
+            return Response({'detail': 'No session armed and no session_id provided.'},
+                            status=status.HTTP_409_CONFLICT)
+        try:
+            session = LessonSession.objects.get(pk=session_id)
+        except LessonSession.DoesNotExist:
+            return Response({'detail': 'Session not found.'}, status=status.HTTP_404_NOT_FOUND)
+    
+    if session.processing_status != 'failed':
+        return Response({
+            'detail': 'Can only retry failed sessions.',
+            'current_processing_status': session.processing_status,
+        }, status=status.HTTP_409_CONFLICT)
+    
+    result = enqueue_retry_session(session.id)
+    return Response({
+        'retried': True,
+        'session_id': session.id,
+        'processing_status': 'pending',
+        'result': {'status': 'retry_queued', 'task_id': result.id},
+    })
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+@throttle_classes([DeviceProcessingThrottle])
+def device_processing_status(request):
+    """Get processing status for the armed session or a specific session."""
+    if not _device_token_ok(request):
+        return _device_forbidden()
+    state = _get_camera_state()
+    session = _armed_session(state)
+    if session is None:
+        session_id = request.query_params.get('session_id')
+        if session_id:
+            try:
+                session = LessonSession.objects.get(pk=session_id)
+            except LessonSession.DoesNotExist:
+                return Response({'detail': 'Session not found.'}, status=status.HTTP_404_NOT_FOUND)
+        else:
+            return Response({
+                'armed': False,
+                'session_status': 'idle',
+                'processing_status': 'idle',
+            })
+    # Derive state from ProcessingTask
+    task = ProcessingTask.objects.filter(session=session).order_by('-created_at').first()
+    state_str = 'none'
+    progress = 0
+    stage = 'queued'
+    stage_detail = ''
+    error_summary = ''
+    attempt = 1
+    if task:
+        stage = task.stage
+        progress = task.progress
+        stage_detail = task.stage_detail
+        error_summary = task.error_summary
+        attempt = task.attempt
+        if task.stage == 'queued':
+            state_str = 'queued'
+        elif task.stage in ('cleaning', 'ocr', 'pdf'):
+            state_str = 'processing'
+        elif task.stage == 'done':
+            state_str = 'completed'
+        elif task.stage == 'failed':
+            state_str = 'failed'
+    return Response({
+        'armed': True,
+        'session_id': session.id,
+        'session_status': session.status,
+        'processing_status': session.processing_status,
+        'processing_error': session.processing_error,
+        'pdf_generated': session.pdf_generated,
+        'email_sent': session.email_sent,
+        'retry_count': session.retry_count,
+        'expires_at': state.expires_at,
+        # New progress reporting fields
+        'state': state_str,
+        'progress': progress,
+        'stage': stage,
+        'stage_detail': stage_detail,
+        'error_summary': error_summary,
+        'attempt': attempt,
+    })
+
+
+@api_view(['GET'])
+@permission_classes([IsAdminOrTeacherRole])
+@throttle_classes([DeviceInfoThrottle])
+def device_info(request):
+    """Admin or teacher-authenticated endpoint for device last-seen status.
+
+    Returns device_last_seen (ISO timestamp or null) and device_online
+    (true if seen in the last 10 seconds). The device token is never
+    sent to the frontend.
+    """
+    from django.utils import timezone as _tz
+    from datetime import timedelta as _td
+    state = _get_camera_state()
+    last_seen = state.last_seen
+    online = bool(last_seen and (_tz.now() - last_seen) <= _td(seconds=10))
+    return Response({
+        'device_last_seen': last_seen.isoformat() if last_seen else None,
+        'device_online': online,
+    })
+
+
 # ---------------------------------------------------------------- teacher auth
 
 def _safe_username(user):
@@ -634,8 +1242,19 @@ def _safe_username(user):
     return 'user_%s' % getattr(user, 'pk', '')
 
 
+def _teacher_approval_status(user):
+    """Return teacher approval status, or null when no TeacherProfile exists."""
+    if not user or not user.is_authenticated:
+        return None
+    profile = getattr(user, 'teacher_profile', None)
+    if profile is None:
+        return None
+    return profile.approval_status
+
+
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([AnonRateThrottle])
 def auth_login(request):
     """Authenticate a teacher and establish a Django session.
 
@@ -667,8 +1286,258 @@ def auth_login(request):
             'id': user.pk,
             'username': _safe_username(user),
             'display_name': _safe_username(user),
+            'role': role_of(user),
+            'teacher_approval_status': _teacher_approval_status(user),
         },
     })
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+@throttle_classes([AnonRateThrottle])
+def auth_register_student(request):
+    """Register a new student account.
+
+    Accepts full_name, email, password, confirm_password, and student_id.
+    Creates a Django User and a linked StudentProfile with empty academic
+    fields until the student joins a section via an enrollment code.
+
+    CSRF is enforced explicitly because ``@api_view`` wraps this view in
+    ``csrf_exempt``.
+    """
+    _enforce_csrf(request)
+
+    full_name = (request.data.get('full_name') or '').strip()
+    email = (request.data.get('email') or '').strip().lower()
+    password = request.data.get('password') or ''
+    confirm_password = request.data.get('confirm_password') or ''
+    student_id = (request.data.get('student_id') or '').strip()
+
+    # Required fields.
+    if not full_name or not email or not password or not confirm_password or not student_id:
+        return Response({'detail': 'All fields are required.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Password match.
+    if password != confirm_password:
+        return Response({'detail': 'Passwords do not match.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Email uniqueness.
+    User = __import__('django.contrib.auth', fromlist=['get_user_model']).get_user_model()
+    if User.objects.filter(email=email).exists():
+        return Response({'detail': 'An account with this email already exists.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Student ID uniqueness.
+    if StudentProfile.objects.filter(student_id=student_id).exists():
+        return Response({'detail': 'This student ID is already registered.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Password validation.
+    try:
+        validate_password(password)
+    except DjangoValidationError as exc:
+        return Response({'detail': list(exc.messages)},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Split full name into first/last name.
+    name_parts = full_name.split(' ', 1)
+    first_name = name_parts[0]
+    last_name = name_parts[1] if len(name_parts) > 1 else ''
+
+    # Atomic creation: no partial User or StudentProfile on failure.
+    from django.db import transaction
+    try:
+        with transaction.atomic():
+            user = User.objects.create_user(
+                username=email,
+                email=email,
+                password=password,
+                first_name=first_name,
+                last_name=last_name,
+            )
+            StudentProfile.objects.create(
+                user=user,
+                student_id=student_id,
+                program='',
+                year_level='',
+                section='',
+            )
+    except Exception:
+        return Response({'detail': 'Registration failed. Please try again.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    return Response({
+        'id': user.pk,
+        'username': user.username,
+        'display_name': full_name,
+        'email': user.email,
+        'role': role_of(user),
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+@throttle_classes([AnonRateThrottle])
+def auth_register_teacher(request):
+    """Register a new teacher account with pending approval status.
+
+    Accepts full_name, email, password, and confirm_password.
+    Creates a Django User and a linked TeacherProfile with
+    approval_status='pending'. The teacher receives no permissions
+    until an admin approves the account.
+
+    CSRF is enforced explicitly because ``@api_view`` wraps this view in
+    ``csrf_exempt``.
+    """
+    _enforce_csrf(request)
+
+    full_name = (request.data.get('full_name') or '').strip()
+    email = (request.data.get('email') or '').strip().lower()
+    password = request.data.get('password') or ''
+    confirm_password = request.data.get('confirm_password') or ''
+
+    # Required fields.
+    if not full_name or not email or not password or not confirm_password:
+        return Response({'detail': 'All fields are required.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Password match.
+    if password != confirm_password:
+        return Response({'detail': 'Passwords do not match.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Email uniqueness.
+    User = __import__('django.contrib.auth', fromlist=['get_user_model']).get_user_model()
+    if User.objects.filter(email=email).exists():
+        return Response({'detail': 'An account with this email already exists.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Password validation.
+    try:
+        validate_password(password)
+    except DjangoValidationError as exc:
+        return Response({'detail': list(exc.messages)},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Split full name into first/last name.
+    name_parts = full_name.split(' ', 1)
+    first_name = name_parts[0]
+    last_name = name_parts[1] if len(name_parts) > 1 else ''
+
+    # Atomic creation: no partial User or TeacherProfile on failure.
+    from django.db import transaction
+    try:
+        with transaction.atomic():
+            user = User.objects.create_user(
+                username=email,
+                email=email,
+                password=password,
+                first_name=first_name,
+                last_name=last_name,
+            )
+            TeacherProfile.objects.create(
+                user=user,
+                approval_status='pending',
+            )
+    except Exception:
+        return Response({'detail': 'Registration failed. Please try again.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Notify all active administrators about the new pending teacher.
+    admin_users = User.objects.filter(is_superuser=True, is_active=True)
+    for admin in admin_users:
+        Notification.objects.create(
+            recipient=admin,
+            actor=user,
+            verb='teacher_registered',
+            description=f'New teacher {full_name} ({email}) has registered and awaits approval.',
+        )
+
+    return Response({
+        'id': user.pk,
+        'username': user.username,
+        'display_name': full_name,
+        'email': user.email,
+        'role': role_of(user),
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def student_join_section(request):
+    """Student joins a course section using an enrollment code.
+
+    Only authenticated students with a StudentProfile may enroll.
+    The enrollment code determines the student's academic assignment.
+    Client-supplied academic fields are never trusted.
+    """
+    # Verify user is a student (has an approved StudentProfile)
+    if not is_student(request.user):
+        return Response({'detail': 'Only students can join sections.'},
+                        status=status.HTTP_403_FORBIDDEN)
+
+    code = (request.data.get('code') or '').strip()
+    if not code:
+        return Response({'detail': 'Enrollment code is required.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    User = __import__('django.contrib.auth', fromlist=['get_user_model']).get_user_model()
+
+    try:
+        with transaction.atomic():
+            # Lock the enrollment code row to prevent concurrent over-use.
+            enrollment_code = SectionEnrollmentCode.objects.select_for_update().get(
+                code=code)
+
+            # Validate code: active, not expired, not at max uses.
+            if not enrollment_code.is_valid():
+                return Response({'detail': 'Invalid or expired enrollment code.'},
+                                status=status.HTTP_400_BAD_REQUEST)
+
+            # Get the student's profile.
+            try:
+                student_profile = request.user.student_profile
+            except StudentProfile.DoesNotExist:
+                return Response({'detail': 'Student profile not found.'},
+                                status=status.HTTP_400_BAD_REQUEST)
+
+            # Student with an assigned course cannot enroll in a different course.
+            if student_profile.course_id is not None:
+                return Response({'detail': 'Student is already enrolled in a course.'},
+                                status=status.HTTP_400_BAD_REQUEST)
+
+            # Get the associated course.
+            course = enrollment_code.course
+
+            # Assign academic fields and course from Course (source of truth).
+            # Program is intentionally left empty: Course.code is a subject
+            # code, not a degree program.
+            student_profile.course = course
+            student_profile.year_level = course.year_level
+            student_profile.section = course.section
+            student_profile.save()
+
+            # Increment use count atomically.
+            enrollment_code.use_count = F('use_count') + 1
+            enrollment_code.save(update_fields=['use_count', 'updated_at'])
+
+            return Response({
+                'detail': 'Successfully enrolled in course.',
+                'course': {
+                    'code': course.code,
+                    'name': course.name,
+                    'section': course.section,
+                },
+                'program': student_profile.program,
+                'year_level': student_profile.year_level,
+                'section': student_profile.section,
+            }, status=status.HTTP_200_OK)
+
+    except SectionEnrollmentCode.DoesNotExist:
+        return Response({'detail': 'Invalid enrollment code.'},
+                        status=status.HTTP_400_BAD_REQUEST)
 
 
 @api_view(['POST'])
@@ -682,12 +1551,14 @@ def auth_logout(request):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def auth_me(request):
-    """Return safe information about the currently authenticated teacher."""
+    """Return safe information about the currently authenticated user."""
     user = request.user
     return Response({
         'id': user.pk,
         'username': _safe_username(user),
         'display_name': _safe_username(user),
+        'role': role_of(user),
+        'teacher_approval_status': _teacher_approval_status(user),
         'is_authenticated': True,
     })
 
@@ -703,3 +1574,77 @@ def csrf_token(request):
     POST, where ``_enforce_csrf`` validates it.
     """
     return JsonResponse({'detail': 'CSRF cookie set.'})
+
+
+# ---------------------------------------------------------------------------
+# Notification API (Stage 4D-6A)
+# ---------------------------------------------------------------------------
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def notification_list(request):
+    """Return the authenticated user's own notifications, newest first.
+
+    Uses the project's default pagination (PageNumberPagination, 20 per page).
+    select_related('actor') avoids N+1 queries when serializing the actor.
+    """
+    qs = (
+        Notification.objects
+        .filter(recipient=request.user)
+        .select_related('actor')
+        .order_by('-created_at')
+    )
+    paginator = PageNumberPagination()
+    page = paginator.paginate_queryset(qs, request)
+    if page is not None:
+        serializer = NotificationSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+    serializer = NotificationSerializer(qs, many=True)
+    return Response(serializer.data)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def notification_unread_count(request):
+    """Return the count of unread notifications for the authenticated user."""
+    count = Notification.objects.filter(
+        recipient=request.user,
+        read=False,
+    ).count()
+    return Response({'unread_count': count})
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def notification_mark_read(request, notification_id):
+    """Mark a single notification as read.
+
+    Only the notification's recipient can mark it. A notification belonging
+    to another user, or a nonexistent ID, results in zero rows updated.
+    Idempotent: marking an already-read notification is a no-op.
+    """
+    updated = Notification.objects.filter(
+        id=notification_id,
+        recipient=request.user,
+    ).update(read=True)
+    return Response({
+        'detail': 'Notification marked as read.',
+        'updated_count': updated,
+    })
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def notification_mark_all_read(request):
+    """Mark all unread notifications as read for the authenticated user.
+
+    Returns the number of notifications that were actually updated.
+    """
+    updated = Notification.objects.filter(
+        recipient=request.user,
+        read=False,
+    ).update(read=True)
+    return Response({
+        'detail': 'All notifications marked as read.',
+        'updated_count': updated,
+    })
