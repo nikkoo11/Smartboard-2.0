@@ -12,7 +12,10 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from apps.core.models import Course, LessonSession, Capture, CameraState, CaptureCommand, ProcessingTask
+from apps.core.models import (
+    Course, LessonSession, Capture, CameraState, CaptureCommand, ProcessingTask,
+    PdfDocument,
+)
 
 DEVICE_TOKEN = 'test-device-token-123'
 
@@ -256,6 +259,9 @@ class DeviceEndSessionTests(_DeviceTestBase):
         self.session.refresh_from_db()
         self.assertEqual(self.session.status, 'processing')
         self.assertEqual(self.session.processing_status, 'pending')
+        task = ProcessingTask.objects.get(session=self.session)
+        self.assertEqual(task.status, 'pending')
+        self.assertEqual(task.task_type, 'process_session')
 
     def test_end_session_when_idle_conflicts(self):
         res = self.client.post('/api/device/end-session/', **self.auth)
@@ -1356,7 +1362,7 @@ class DeviceProgressReportingTests(_DeviceTestBase):
 
 @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
 class DeviceProgressRangeTests(_DeviceTestBase):
-    """Progress range tests for process_session_automatically stages."""
+    """Progress and review-state tests for process_session_automatically."""
 
     def _make_session_with_captures(self, count=4):
         """Create an armed session with N captures."""
@@ -1372,6 +1378,195 @@ class DeviceProgressRangeTests(_DeviceTestBase):
             capture_ids.append(res.data['id'])
         return capture_ids
 
+    @staticmethod
+    def _write_cleaned_image(input_path, output_path, strength=0.5):
+        with open(output_path, 'wb') as cleaned:
+            cleaned.write(_real_jpeg_bytes())
+        return {'clean_ms': 10}
+
+    def test_worker_stops_after_ocr_and_waits_for_review(self):
+        self._make_session_with_captures(2)
+        end_response = self.client.post('/api/device/end-session/', **self.auth)
+        self.assertEqual(end_response.status_code, 200)
+        task = ProcessingTask.objects.get(session=self.session)
+        self.assertEqual(task.status, 'pending')
+
+        from apps.core.management.commands.process_tasks import Command
+        from unittest.mock import patch
+        with patch(
+            'apps.core.processing_service.clean_board_image',
+            side_effect=self._write_cleaned_image,
+        ) as mock_clean:
+            with patch(
+                'apps.core.processing_service.run_ocr',
+                side_effect=[
+                    {'text': 'First board text'},
+                    {'text': 'Second board text'},
+                ],
+            ) as mock_ocr:
+                with patch('apps.core.processing_service.build_session_pdf') as mock_pdf:
+                    Command().process_pending_tasks()
+
+        task.refresh_from_db()
+        self.session.refresh_from_db()
+        self.assertEqual(mock_clean.call_count, 2)
+        self.assertEqual(mock_ocr.call_count, 2)
+        self.assertEqual(task.status, 'completed')
+        self.assertEqual(task.stage, 'awaiting_review')
+        self.assertEqual(task.progress, 100)
+        self.assertEqual(self.session.status, 'processing')
+        self.assertEqual(self.session.processing_status, 'awaiting_review')
+        self.assertFalse(self.session.pdf_generated)
+        self.assertEqual(PdfDocument.objects.filter(session=self.session).count(), 0)
+        mock_pdf.assert_not_called()
+
+        captures = list(Capture.objects.filter(session=self.session).order_by('created_at'))
+        self.assertEqual(
+            [capture.extracted_text for capture in captures],
+            ['First board text', 'Second board text'],
+        )
+        self.assertEqual(
+            [capture.original_extracted_text for capture in captures],
+            ['First board text', 'Second board text'],
+        )
+        self.assertTrue(all(capture.cleaned_image for capture in captures))
+
+        status_response = self.client.get(
+            '/api/device/processing-status/?session_id=%s' % self.session.id,
+            **self.auth,
+        )
+        self.assertEqual(status_response.status_code, 200)
+        self.assertEqual(status_response.data['state'], 'awaiting_review')
+
+    def test_empty_and_failed_ocr_results_are_reported_for_review(self):
+        self._make_session_with_captures(2)
+
+        from .processing_service import process_session_automatically
+        from unittest.mock import patch
+        with patch(
+            'apps.core.processing_service.clean_board_image',
+            side_effect=self._write_cleaned_image,
+        ):
+            with patch(
+                'apps.core.processing_service.run_ocr',
+                side_effect=[{'text': ''}, RuntimeError('OCR engine unavailable')],
+            ):
+                result = process_session_automatically(self.session.id)
+
+        self.session.refresh_from_db()
+        task = ProcessingTask.objects.filter(session=self.session).latest('created_at')
+        captures = list(Capture.objects.filter(session=self.session).order_by('created_at'))
+        self.assertEqual(result['status'], 'awaiting_review')
+        self.assertEqual(result['failed'], 2)
+        self.assertEqual(self.session.processing_status, 'awaiting_review')
+        self.assertEqual(task.stage, 'awaiting_review')
+        self.assertIn('2 need attention', task.stage_detail)
+        self.assertEqual(captures[0].status, 'failed')
+        self.assertIn('returned no text', captures[0].error_message)
+        self.assertEqual(captures[1].status, 'failed')
+        self.assertIn('OCR engine unavailable', captures[1].error_message)
+        self.assertFalse(self.session.pdf_generated)
+        self.assertFalse(PdfDocument.objects.filter(session=self.session).exists())
+
+    def test_retry_does_not_replace_teacher_corrected_text_or_original_ocr(self):
+        capture_id = self._make_session_with_captures(1)[0]
+        capture = Capture.objects.get(pk=capture_id)
+        capture.original_extracted_text = 'Initial OCR result'
+        capture.extracted_text = 'Teacher correction'
+        capture.save(update_fields=['original_extracted_text', 'extracted_text'])
+
+        self.session.status = 'processing'
+        self.session.processing_status = 'failed'
+        self.session.save(update_fields=['status', 'processing_status'])
+
+        from .processing_service import process_session_automatically, retry_session_processing
+        from unittest.mock import patch
+        retry_session_processing(self.session.id)
+        with patch(
+            'apps.core.processing_service.clean_board_image',
+            side_effect=self._write_cleaned_image,
+        ):
+            with patch(
+                'apps.core.processing_service.run_ocr',
+                return_value={'text': 'Different OCR on retry'},
+            ):
+                result = process_session_automatically(self.session.id)
+
+        capture.refresh_from_db()
+        self.assertEqual(result['status'], 'awaiting_review')
+        self.assertEqual(capture.original_extracted_text, 'Initial OCR result')
+        self.assertEqual(capture.extracted_text, 'Teacher correction')
+
+    def test_original_ocr_text_is_read_only_through_capture_api(self):
+        capture_id = self._make_session_with_captures(1)[0]
+        capture = Capture.objects.get(pk=capture_id)
+        capture.original_extracted_text = 'Immutable OCR result'
+        capture.extracted_text = 'Editable text'
+        capture.save(update_fields=['original_extracted_text', 'extracted_text'])
+
+        response = self.client.patch(
+            '/api/captures/%s/' % capture.id,
+            {
+                'original_extracted_text': 'Attempted replacement',
+                'extracted_text': 'Teacher correction',
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        capture.refresh_from_db()
+        self.assertEqual(capture.original_extracted_text, 'Immutable OCR result')
+        self.assertEqual(capture.extracted_text, 'Teacher correction')
+
+    def test_finalized_session_and_pdf_are_not_reprocessed(self):
+        self.session.status = 'finalized'
+        self.session.processing_status = 'completed'
+        self.session.pdf_generated = True
+        self.session.save(update_fields=['status', 'processing_status', 'pdf_generated'])
+        pdf = PdfDocument.objects.create(
+            session=self.session,
+            file='pdfs/legacy-session.pdf',
+        )
+
+        from .processing_service import process_session_automatically
+        from unittest.mock import patch
+        with patch('apps.core.processing_service.clean_board_image') as mock_clean:
+            with patch('apps.core.processing_service.run_ocr') as mock_ocr:
+                with patch('apps.core.processing_service.build_session_pdf') as mock_pdf:
+                    result = process_session_automatically(self.session.id)
+
+        self.session.refresh_from_db()
+        pdf.refresh_from_db()
+        self.assertEqual(result['status'], 'already_completed')
+        self.assertEqual(self.session.status, 'finalized')
+        self.assertEqual(self.session.processing_status, 'completed')
+        self.assertTrue(self.session.pdf_generated)
+        self.assertEqual(pdf.file.name, 'pdfs/legacy-session.pdf')
+        mock_clean.assert_not_called()
+        mock_ocr.assert_not_called()
+        mock_pdf.assert_not_called()
+
+    def test_worker_marks_returned_processing_failure_as_failed(self):
+        from apps.core.management.commands.process_tasks import Command
+        from apps.core.tasks import enqueue_process_session
+        from unittest.mock import patch
+        task = enqueue_process_session(self.session.id)
+
+        with patch(
+            'apps.core.management.commands.process_tasks.process_session_automatically',
+            return_value={
+                'status': 'failed',
+                'error': 'OCR engine crashed',
+                'stage': 'ocr',
+            },
+        ):
+            Command().process_pending_tasks()
+
+        task.refresh_from_db()
+        self.assertEqual(task.status, 'failed')
+        self.assertEqual(task.stage, 'failed')
+        self.assertIn('OCR engine crashed', task.error_message)
+
     @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
     def test_cleaning_progress_stays_within_0_30(self):
         """cleaning stage: progress 0-30 when only cleaning runs."""
@@ -1380,8 +1575,7 @@ class DeviceProgressRangeTests(_DeviceTestBase):
         from .processing_service import process_session_automatically
         from unittest.mock import patch
 
-        # Cleaning runs (mocked, no real file), OCR fails immediately so
-        # PDF stage is never reached → cleaning progress (0-30) is preserved
+        # A global OCR-stage error preserves the last completed progress.
         from .processing_service import SessionProcessingError
         def _fail_ocr(session, task):
             raise SessionProcessingError('OCR failed', stage='ocr')
@@ -1392,36 +1586,32 @@ class DeviceProgressRangeTests(_DeviceTestBase):
 
         task = ProcessingTask.objects.filter(session=self.session).order_by('-created_at').first()
         self.assertIsNotNone(task)
-        # cleaning: progress 0-30 (OCR failed immediately, so progress
-        # reflects the cleaning stage boundary)
+        # OCR failed immediately, so progress remains at the cleaning boundary.
         self.assertGreaterEqual(task.progress, 0)
         self.assertLessEqual(task.progress, 30)
         self.assertEqual(task.error_summary, 'OCR step failed')
 
     @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
     def test_ocr_progress_scales_with_captures(self):
-        """OCR stage: progress 30-85, scales with captures_done/captures_total."""
+        """OCR progress completes at 100 when the session becomes reviewable."""
         self._make_session_with_captures(4)
 
         from .processing_service import process_session_automatically
         from unittest.mock import patch
 
-        # Cleaning + OCR run, PDF fails → observe OCR progress
+        # Cleaning + OCR run; the service now stops for teacher review.
         with patch('apps.core.processing_service.clean_board_image') as mock_clean:
             mock_clean.return_value = {'clean_ms': 100}
             with patch('apps.core.processing_service.run_ocr') as mock_ocr:
                 mock_ocr.return_value = {'text': 'sample text'}
-                with patch('apps.core.processing_service.build_session_pdf', return_value=None):
-                    result = process_session_automatically(self.session.id)
+                result = process_session_automatically(self.session.id)
 
         self.session.refresh_from_db()
         task = ProcessingTask.objects.filter(session=self.session).order_by('-created_at').first()
         self.assertIsNotNone(task)
-        # OCR: progress 30-85
-        self.assertGreaterEqual(task.progress, 30)
-        self.assertLessEqual(task.progress, 85)
-        self.assertEqual(task.stage, 'failed')
-        self.assertEqual(task.error_summary, 'PDF step failed')
+        self.assertEqual(task.progress, 100)
+        self.assertEqual(task.stage, 'awaiting_review')
+        self.assertEqual(result['status'], 'awaiting_review')
 
     @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
     @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
@@ -1436,9 +1626,7 @@ class DeviceProgressRangeTests(_DeviceTestBase):
             mock_clean.return_value = {'clean_ms': 100}
             with patch('apps.core.processing_service.run_ocr') as mock_ocr:
                 mock_ocr.return_value = {'text': 'sample text'}
-                with patch('apps.core.processing_service.build_session_pdf') as mock_pdf:
-                    mock_pdf.return_value = None
-                    process_session_automatically(self.session.id)
+                process_session_automatically(self.session.id)
 
         task = ProcessingTask.objects.filter(session=self.session).order_by('-created_at').first()
         # OCR loop sets stage_detail to 'N of 4' for each capture
@@ -1470,8 +1658,8 @@ class DeviceProgressRangeTests(_DeviceTestBase):
         self.assertIn('4 of 4', task.stage_detail)
 
     @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
-    def test_pdf_progress_within_85_100(self):
-        """PDF stage: progress 85-100."""
+    def test_ocr_completion_waits_for_review_without_generating_pdf(self):
+        """OCR completion reports review state without generating a PDF."""
         self._make_session_with_captures(2)
 
         from .processing_service import process_session_automatically
@@ -1482,17 +1670,21 @@ class DeviceProgressRangeTests(_DeviceTestBase):
             with patch('apps.core.processing_service.run_ocr') as mock_ocr:
                 mock_ocr.return_value = {'text': 'sample text'}
                 with patch('apps.core.processing_service.build_session_pdf') as mock_pdf:
-                    mock_pdf.return_value = b'fake-pdf-bytes'
-                    process_session_automatically(self.session.id)
+                    result = process_session_automatically(self.session.id)
 
+        self.session.refresh_from_db()
         task = ProcessingTask.objects.filter(session=self.session).order_by('-created_at').first()
-        # PDF stage: progress 85-100
-        self.assertGreaterEqual(task.progress, 85)
-        self.assertLessEqual(task.progress, 100)
+        self.assertEqual(result['status'], 'awaiting_review')
+        self.assertEqual(task.progress, 100)
+        self.assertEqual(task.stage, 'awaiting_review')
+        self.assertEqual(self.session.processing_status, 'awaiting_review')
+        self.assertFalse(self.session.pdf_generated)
+        self.assertFalse(PdfDocument.objects.filter(session=self.session).exists())
+        mock_pdf.assert_not_called()
 
     @override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
-    def test_done_equals_100_only_after_pdf_exists(self):
-        """progress=100 and stage='done' ONLY after PDF record exists."""
+    def test_ocr_finishes_at_100_without_finalizing_or_creating_pdf(self):
+        """OCR completion is distinct from final PDF generation."""
         self._make_session_with_captures(1)
 
         from .processing_service import process_session_automatically
@@ -1503,18 +1695,18 @@ class DeviceProgressRangeTests(_DeviceTestBase):
             with patch('apps.core.processing_service.run_ocr') as mock_ocr:
                 mock_ocr.return_value = {'text': 'sample text'}
                 with patch('apps.core.processing_service.build_session_pdf') as mock_pdf:
-                    mock_pdf.return_value = b'fake-pdf-bytes'
                     result = process_session_automatically(self.session.id)
 
         self.session.refresh_from_db()
         task = ProcessingTask.objects.filter(session=self.session).order_by('-created_at').first()
         self.assertEqual(task.progress, 100)
-        self.assertEqual(task.stage, 'done')
-        self.assertEqual(result['status'], 'completed')
-        # PDF record should exist
-        from apps.core.models import PdfDocument
-        self.assertTrue(PdfDocument.objects.filter(session=self.session).exists())
-        self.assertTrue(self.session.pdf_generated)
+        self.assertEqual(task.stage, 'awaiting_review')
+        self.assertEqual(result['status'], 'awaiting_review')
+        self.assertEqual(self.session.status, 'processing')
+        self.assertEqual(self.session.processing_status, 'awaiting_review')
+        self.assertFalse(PdfDocument.objects.filter(session=self.session).exists())
+        self.assertFalse(self.session.pdf_generated)
+        mock_pdf.assert_not_called()
 
 
 class CsrfLoginTests(TestCase):

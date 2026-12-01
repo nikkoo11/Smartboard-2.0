@@ -25,8 +25,7 @@ def _update_task_progress(task, stage, progress, stage_detail='', error_summary=
     """Update ProcessingTask progress fields (small, targeted saves)."""
     task.stage = stage
     task.progress = progress
-    if stage_detail:
-        task.stage_detail = stage_detail
+    task.stage_detail = stage_detail
     if error_summary:
         task.error_summary = error_summary[:60]
     task.save(update_fields=['stage', 'progress', 'stage_detail', 'error_summary'])
@@ -61,18 +60,17 @@ def _clean_all_captures(session, task):
     captures = session.captures.all().order_by('created_at')
     _update_task_progress(task, 'cleaning', 0, '')
     for capture in captures:
-        if not capture.image:
-            continue
-        input_path = capture.image.path
-        if not os.path.exists(input_path):
-            logger.warning('Capture %s: original image missing at %s', capture.id, input_path)
-            continue
-        media_root = settings.MEDIA_ROOT
-        output_dir = os.path.join(media_root, 'board_cleaned')
-        os.makedirs(output_dir, exist_ok=True)
-        filename = 'cleaned_%s.png' % capture.id
-        output_path = os.path.join(output_dir, filename)
         try:
+            if not capture.image:
+                raise ValueError('Capture has no original image.')
+            input_path = capture.image.path
+            if not os.path.exists(input_path):
+                raise FileNotFoundError('Original image file is missing.')
+
+            output_dir = os.path.join(settings.MEDIA_ROOT, 'board_cleaned')
+            os.makedirs(output_dir, exist_ok=True)
+            filename = 'cleaned_%s.png' % capture.id
+            output_path = os.path.join(output_dir, filename)
             result = clean_board_image(input_path, output_path, strength=0.5)
             with open(output_path, 'rb') as f:
                 capture.cleaned_image.save(filename, ContentFile(f.read()), save=False)
@@ -82,6 +80,9 @@ def _clean_all_captures(session, task):
             capture.save(update_fields=['cleaned_image', 'clean_ms', 'status', 'processed_at'])
         except Exception as exc:
             logger.error('Capture %s cleaning failed: %s', capture.id, exc)
+            capture.status = 'failed'
+            capture.error_message = ('Image cleaning failed: %s' % exc)[:500]
+            capture.save(update_fields=['status', 'error_message'])
             continue
     _update_task_progress(task, 'cleaning', 30, '')
 
@@ -90,36 +91,79 @@ def _ocr_all_captures(session, task):
     captures = session.captures.all().order_by('created_at')
     total = captures.count()
     _update_task_progress(task, 'ocr', 30, f'0 of {total}' if total else '0 of 0')
+    succeeded = 0
+    failed = 0
+
     for i, capture in enumerate(captures, start=1):
-        if not capture.image:
-            continue
-        source = 'cleaned' if (capture.cleaned_image and os.path.exists(capture.cleaned_image.path)) else 'original'
-        if source == 'cleaned':
-            image_path = capture.cleaned_image.path
-        else:
-            image_path = capture.image.path
-        if not os.path.exists(image_path):
-            logger.warning('Capture %s: source image missing at %s', capture.id, image_path)
-            continue
+        cleaning_succeeded = capture.status != 'failed'
+        capture.status = 'processing'
+        capture.error_message = ''
+        capture.save(update_fields=['status', 'error_message'])
+
         try:
+            if not capture.image:
+                raise ValueError('Capture has no original image.')
+
+            use_cleaned_image = (
+                cleaning_succeeded
+                and capture.cleaned_image
+                and os.path.exists(capture.cleaned_image.path)
+            )
+            source = 'cleaned' if use_cleaned_image else 'original'
+            image_path = capture.cleaned_image.path if source == 'cleaned' else capture.image.path
+            if not os.path.exists(image_path):
+                raise FileNotFoundError('OCR source image is missing.')
+
+            image = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+            if image is None:
+                raise ValueError('OCR source image could not be decoded.')
             result = run_ocr(
-                cv2.imread(image_path, cv2.IMREAD_GRAYSCALE),
+                image,
                 psm=6,
                 min_conf=0,
                 filter='line'
             )
+            text = (result.get('text') or '').strip()
         except Exception as exc:
             logger.error('Capture %s OCR failed: %s', capture.id, exc)
-            continue
-        if result['text'].strip():
-            capture.extracted_text = result['text']
+            capture.status = 'failed'
             capture.ocr_engine = 'tesseract'
-            capture.status = 'done'
+            capture.error_message = ('OCR failed: %s' % exc)[:500]
             capture.processed_at = timezone.now()
-            capture.save(update_fields=['extracted_text', 'ocr_engine', 'status', 'processed_at'])
+            capture.save(update_fields=[
+                'status', 'ocr_engine', 'error_message', 'processed_at',
+            ])
+            failed += 1
+        else:
+            capture.ocr_engine = 'tesseract'
+            capture.processed_at = timezone.now()
+            if text:
+                if not capture.original_extracted_text:
+                    capture.original_extracted_text = result['text']
+                if not capture.extracted_text.strip():
+                    capture.extracted_text = result['text']
+                capture.status = 'done'
+                capture.error_message = ''
+                capture.save(update_fields=[
+                    'original_extracted_text', 'extracted_text', 'ocr_engine',
+                    'status', 'error_message', 'processed_at',
+                ])
+                succeeded += 1
+            else:
+                capture.status = 'failed'
+                capture.error_message = (
+                    'OCR returned no text; any existing saved text was preserved.'
+                )
+                capture.save(update_fields=[
+                    'ocr_engine', 'status', 'error_message', 'processed_at',
+                ])
+                failed += 1
+
         # Progress scales 30-85 across captures (55 points)
         progress = 30 + int(i / total * 55) if total else 85
         _update_task_progress(task, 'ocr', progress, f'{i} of {total}')
+
+    return {'total': total, 'succeeded': succeeded, 'failed': failed}
 
 
 def _generate_session_pdf(session):
@@ -195,7 +239,7 @@ def process_session_automatically(session_id):
     """Main entry point for automatic session processing.
     
     This function should be called after the session is ended (long press).
-    It performs the complete pipeline: cleaning -> OCR -> PDF -> email.
+    It cleans captures and runs OCR, then leaves the session for teacher review.
     """
     import cv2
     
@@ -204,10 +248,24 @@ def process_session_automatically(session_id):
     except LessonSession.DoesNotExist:
         raise SessionProcessingError('Session not found', stage='init')
     
-    if session.processing_status == 'completed':
+    if session.processing_status == 'completed' or session.pdf_generated or session.status == 'finalized':
         logger.info('Session %s already processed', session_id)
         return {'status': 'already_completed'}
     
+    if session.processing_status == 'awaiting_review':
+        logger.info('Session %s is already awaiting review', session_id)
+        task = ProcessingTask.objects.filter(session=session).order_by('-created_at').first()
+        if task and task.status == 'running':
+            total = session.captures.count()
+            failed = session.captures.filter(status='failed').count()
+            _update_task_progress(
+                task,
+                'awaiting_review',
+                100,
+                '%d captures; %d need attention' % (total - failed, failed),
+            )
+        return {'status': 'awaiting_review'}
+
     if session.processing_status in ('cleaning', 'ocr', 'pdf', 'email'):
         raise SessionProcessingError('Processing already in progress', stage=session.processing_status)
     
@@ -226,23 +284,22 @@ def process_session_automatically(session_id):
         
         _update_task_progress(task, 'ocr', 30, '')
         _update_session_status(session, 'ocr')
-        _ocr_all_captures(session, task)
-        
-        _update_task_progress(task, 'pdf', 85, '')
-        _update_session_status(session, 'pdf')
-        if not _generate_session_pdf(session):
-            raise SessionProcessingError('PDF generation failed', stage='pdf')
-        
-        # progress=100, stage="done" ONLY after PDF is saved
-        _update_task_progress(task, 'done', 100, '')
+        ocr_result = _ocr_all_captures(session, task)
 
-        session.status = 'finalized'
-        session.processing_status = 'completed'
-        session.processing_completed_at = timezone.now()
+        _update_task_progress(
+            task,
+            'awaiting_review',
+            100,
+            '%d of %d captures processed; %d need attention' % (
+                ocr_result['succeeded'], ocr_result['total'], ocr_result['failed'],
+            ),
+        )
+        session.status = 'processing'
+        session.processing_status = 'awaiting_review'
         session.processing_error = ''
-        session.save(update_fields=['status', 'processing_status', 'processing_completed_at', 'processing_error'])
+        session.save(update_fields=['status', 'processing_status', 'processing_error'])
         
-        return {'status': 'completed'}
+        return {'status': 'awaiting_review', **ocr_result}
     
     except SessionProcessingError as exc:
         # Keep last progress, set stage="failed" and short error_summary

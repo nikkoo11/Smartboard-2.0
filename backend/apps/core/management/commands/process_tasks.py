@@ -80,6 +80,14 @@ class Command(BaseCommand):
             else:
                 raise ValueError(f'Unknown task type: {task.task_type}')
 
+            if isinstance(result, dict) and result.get('status') == 'failed':
+                self.handle_task_failure(
+                    task,
+                    result.get('error') or 'Session processing failed',
+                    result.get('stage'),
+                )
+                return
+
             # Mark task as completed
             with transaction.atomic():
                 task = ProcessingTask.objects.select_for_update().get(pk=task.pk)
@@ -101,7 +109,11 @@ class Command(BaseCommand):
             task = ProcessingTask.objects.select_for_update().get(pk=task.pk)
             task.status = 'failed'
             task.error_message = error_message[:500]
+            task.stage = 'failed'
+            task.error_summary = error_message[:60]
             task.completed_at = timezone.now()
-            task.save(update_fields=['status', 'error_message', 'completed_at'])
+            task.save(update_fields=[
+                'status', 'error_message', 'stage', 'error_summary', 'completed_at',
+            ])
 
         self.stderr.write(self.style.ERROR(f'Task {task.id} failed: {error_message}'))

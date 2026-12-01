@@ -164,3 +164,22 @@ AUTH_PASSWORD_VALIDATORS = [
     {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
     {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
 ]
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {
+        'gemini_ocr_console': {
+            'class': 'logging.StreamHandler',
+            'level': 'INFO',
+            'stream': 'ext://sys.stderr',
+        },
+    },
+    'loggers': {
+        'smartboard.gemini_ocr': {
+            'handlers': ['gemini_ocr_console'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+    },
+}

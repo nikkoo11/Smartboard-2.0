@@ -1,8 +1,14 @@
+import datetime
+import json
 import logging
+import math
 import mimetypes
 import os
+import random
 import re
+import sys
 import time
+from email.utils import parsedate_to_datetime
 
 import cv2
 import numpy as np
@@ -12,6 +18,13 @@ from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), '.env'))
 
 logger = logging.getLogger(__name__)
+gemini_attempt_logger = logging.getLogger('smartboard.gemini_ocr')
+
+GEMINI_DEFAULT_MODEL = 'gemini-3.1-flash-lite'
+GEMINI_REQUEST_TIMEOUT_LIMIT_MS = 45000
+GEMINI_OVERALL_DEADLINE_SECONDS = 120
+GEMINI_MAX_ATTEMPTS = 3
+GEMINI_RETRY_AFTER_LIMIT_SECONDS = 30
 
 
 def _sanitize_error(msg: str, key: str = None) -> str:
@@ -130,47 +143,235 @@ def _gemini_timeout_ms() -> int:
     """Resolve the Gemini request timeout in milliseconds.
 
     Reads GEMINI_OCR_TIMEOUT_MS from the environment. Falls back to a
-    30 s default so a slow or hung model cannot block a request thread
-    indefinitely. The value is clamped to a sane range to guard against
-    misconfiguration.
+    45 s default and hard maximum so a slow request cannot block a request
+    thread indefinitely. The overall OCR deadline is enforced separately.
     """
-    raw = os.environ.get('GEMINI_OCR_TIMEOUT_MS', '30000')
+    raw = os.environ.get(
+        'GEMINI_OCR_TIMEOUT_MS', str(GEMINI_REQUEST_TIMEOUT_LIMIT_MS)
+    )
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        value = 30000
+        value = GEMINI_REQUEST_TIMEOUT_LIMIT_MS
     if value <= 0:
-        value = 30000
-    return min(value, 600000)
+        value = GEMINI_REQUEST_TIMEOUT_LIMIT_MS
+    return min(value, GEMINI_REQUEST_TIMEOUT_LIMIT_MS)
 
 
 def _is_timeout(exc: Exception) -> bool:
-    """Return True when the exception indicates an HTTP request timeout.
-
-    The google-genai SDK surfaces timeouts through httpx (or httpx2)
-    and occasionally through its own APIError wrapper. We detect them by
-    class name so we do not depend on private SDK attributes.
-    """
-    name = type(exc).__name__
-    if name in ('TimeoutException', 'ConnectTimeout', 'ReadTimeout',
-                'WriteTimeout', 'PoolTimeout'):
+    if isinstance(exc, TimeoutError):
         return True
-    try:
-        import httpx
-        if isinstance(exc, httpx.TimeoutException):
+    for module_name in ('httpx', 'httpx2'):
+        try:
+            module = __import__(module_name)
+        except ImportError:
+            continue
+        timeout_exception = getattr(module, 'TimeoutException', None)
+        if timeout_exception and isinstance(exc, timeout_exception):
             return True
-    except Exception:
-        pass
-    try:
-        import httpx2
-        if isinstance(exc, httpx2.TimeoutException):
-            return True
-    except Exception:
-        pass
     return False
 
 
-def run_gemini_ocr(image_path, model='gemini-2.0-flash'):
+def _is_transient_transport_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    for module_name in ('httpx', 'httpx2'):
+        try:
+            module = __import__(module_name)
+        except ImportError:
+            continue
+        transport_error = getattr(module, 'TransportError', None)
+        if transport_error and isinstance(exc, transport_error):
+            return True
+    return False
+
+
+def _http_status_code(exc: Exception):
+    response = getattr(exc, 'response', None)
+    for candidate in (
+        getattr(exc, 'code', None),
+        getattr(response, 'status_code', None),
+    ):
+        try:
+            return int(candidate)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _quota_metadata_strings(value):
+    relevant_keys = {
+        'description', 'limit', 'metric', 'quota', 'quotaid', 'quotametric',
+        'reason', 'subject',
+    }
+    if isinstance(value, dict):
+        for key, child in value.items():
+            normalized_key = str(key).lower().replace('_', '')
+            if normalized_key in relevant_keys and isinstance(child, str):
+                yield child
+            if isinstance(child, (dict, list)):
+                yield from _quota_metadata_strings(child)
+    elif isinstance(value, list):
+        for child in value:
+            if isinstance(child, (dict, list)):
+                yield from _quota_metadata_strings(child)
+
+
+def _is_per_minute_rate_limit(exc: Exception) -> bool:
+    if _http_status_code(exc) != 429:
+        return False
+    details = getattr(exc, 'details', None)
+    return any(
+        'perminute' in re.sub(r'[^a-z0-9]', '', value.lower())
+        for value in _quota_metadata_strings(details)
+    )
+
+
+def _is_retryable_gemini_error(exc: Exception) -> bool:
+    status_code = _http_status_code(exc)
+    if status_code == 429:
+        return _is_per_minute_rate_limit(exc)
+    if status_code == 408 or (
+        status_code is not None and 500 <= status_code <= 599
+    ):
+        return True
+    return _is_transient_transport_error(exc)
+
+
+def _retry_after_seconds(exc: Exception):
+    response = getattr(exc, 'response', None)
+    headers = getattr(response, 'headers', None)
+    if not headers:
+        return None
+    raw_value = None
+    try:
+        raw_value = headers.get('Retry-After')
+        if raw_value is None:
+            raw_value = next(
+                (
+                    value for key, value in headers.items()
+                    if str(key).lower() == 'retry-after'
+                ),
+                None,
+            )
+    except (AttributeError, TypeError):
+        return None
+    if raw_value is None:
+        return None
+    try:
+        seconds = float(raw_value)
+        return seconds if math.isfinite(seconds) else None
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(str(raw_value))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=datetime.timezone.utc)
+        return (retry_at - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+
+
+def _retry_delay(attempt: int, exc: Exception, remaining_seconds: float) -> float:
+    backoff_seconds = min(2 ** (attempt - 1), 2)
+    retry_after = _retry_after_seconds(exc)
+    if retry_after is not None:
+        backoff_seconds = max(backoff_seconds, retry_after)
+    delay = min(
+        backoff_seconds + random.uniform(0, 0.25),
+        GEMINI_RETRY_AFTER_LIMIT_SECONDS,
+    )
+    return min(max(delay, 0), max(remaining_seconds, 0))
+
+
+def _metadata_value(metadata, name):
+    if isinstance(metadata, dict):
+        return metadata.get(name)
+    return getattr(metadata, name, None)
+
+
+def _response_text(response) -> str:
+    try:
+        text = getattr(response, 'text', None)
+    except (AttributeError, IndexError, TypeError, ValueError):
+        text = None
+    if text:
+        return str(text).strip()
+    try:
+        candidates = getattr(response, 'candidates', None) or []
+        parts = getattr(candidates[0].content, 'parts', None) or []
+        for part in parts:
+            part_text = getattr(part, 'text', None)
+            if part_text:
+                return str(part_text).strip()
+    except (AttributeError, IndexError, TypeError):
+        return ''
+    return ''
+
+
+def _finish_reason(response):
+    try:
+        candidates = getattr(response, 'candidates', None) or []
+        reason = getattr(candidates[0], 'finish_reason', None)
+    except (AttributeError, IndexError, TypeError):
+        return None
+    if reason is None:
+        return None
+    return str(getattr(reason, 'name', None) or getattr(reason, 'value', reason))
+
+
+def _emit_gemini_attempt(fields, level=logging.INFO):
+    log_entry = {
+        'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        **fields,
+    }
+    try:
+        gemini_attempt_logger.log(
+            level,
+            json.dumps(log_entry, sort_keys=True, separators=(',', ':')),
+        )
+    except Exception as exc:
+        # OCR must continue if a custom log handler fails.
+        try:
+            sys.stderr.write(
+                'Gemini OCR attempt logging failed: %s\n' % type(exc).__name__
+            )
+        except Exception:
+            # No logging sink remains; preserve the OCR result.
+            return
+
+
+def _failure_reason(exc: Exception, api_key: str) -> str:
+    status = getattr(exc, 'status', None)
+    if status:
+        return _sanitize_error(str(status), api_key)
+    if _is_timeout(exc):
+        return 'timeout'
+    if _is_transient_transport_error(exc):
+        return 'transport_error'
+    return type(exc).__name__
+
+
+def _retry_reason(exc: Exception) -> str:
+    status_code = _http_status_code(exc)
+    if status_code == 429 and _is_per_minute_rate_limit(exc):
+        return 'per_minute_rate_limit'
+    if status_code == 408 or (
+        status_code is not None and 500 <= status_code <= 599
+    ):
+        return 'transient_http_status'
+    if _is_timeout(exc):
+        return 'timeout'
+    if _is_transient_transport_error(exc):
+        return 'transient_transport'
+    return 'not_retryable'
+
+
+def run_gemini_ocr(image_path, model=None, capture_id=None):
+    """Run OCR with one configured model and bounded, application-managed retries.
+
+    ``model`` remains accepted for call compatibility, but model selection is
+    controlled only by GEMINI_OCR_MODEL.
+    """
     api_key = os.environ.get('GEMINI_API_KEY')
     if not api_key:
         raise RuntimeError('GEMINI_API_KEY is not configured in backend environment.')
@@ -190,72 +391,158 @@ def run_gemini_ocr(image_path, model='gemini-2.0-flash'):
 
     try:
         from google import genai
-        from google.genai import types, errors
-    except Exception as exc:
+        from google.genai import types
+    except ImportError as exc:
         raise ImportError('google-genai SDK is not available: %s' % exc)
 
-    # Resolve candidate models in priority order
-    env_model = os.environ.get('GEMINI_OCR_MODEL')
-    candidate_models = []
-    if env_model:
-        candidate_models.append(env_model)
-    if model and model not in candidate_models:
-        candidate_models.append(model)
-    for fallback in ['gemini-3.1-flash-lite', 'gemini-3.5-flash']:
-        if fallback not in candidate_models:
-            candidate_models.append(fallback)
+    configured_model = _sanitize_error(
+        os.environ.get('GEMINI_OCR_MODEL', GEMINI_DEFAULT_MODEL).strip()
+        or GEMINI_DEFAULT_MODEL,
+        api_key,
+    ).strip() or GEMINI_DEFAULT_MODEL
+    timeout_limit_ms = _gemini_timeout_ms()
+    start_time = time.monotonic()
+    deadline = start_time + GEMINI_OVERALL_DEADLINE_SECONDS
 
-    client = genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(timeout=_gemini_timeout_ms())
-    )
-
-    last_error = None
-    response = None
-    chosen_model = None
-
-    for cand_model in candidate_models:
-        try:
-            logger.info("Attempting Gemini OCR with model: %s", cand_model)
-            response = client.models.generate_content(
-                model=cand_model,
-                contents=[
-                    types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
-                    GEMINI_PROMPT,
-                ],
-                config=types.GenerateContentConfig(
-                    temperature=0.0,
-                    automatic_continuation=False
-                ),
+    for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
+        remaining_seconds = deadline - time.monotonic()
+        if remaining_seconds <= 0:
+            _emit_gemini_attempt({
+                'event': 'gemini_ocr_attempt',
+                'capture_id': str(capture_id) if capture_id is not None else None,
+                'model': configured_model,
+                'attempt': attempt,
+                'max_attempts': GEMINI_MAX_ATTEMPTS,
+                'outcome': 'deadline_exceeded',
+                'duration_ms': int((time.monotonic() - start_time) * 1000),
+            }, level=logging.WARNING)
+            raise RuntimeError(
+                'Gemini OCR exceeded the %d-second overall deadline.'
+                % GEMINI_OVERALL_DEADLINE_SECONDS
             )
-            chosen_model = cand_model
-            break
-        except (errors.ClientError, errors.ServerError) as exc:
-            sanitized = _sanitize_error(str(exc), api_key)
-            last_error = sanitized
-            logger.warning("Gemini model '%s' failed: %s", cand_model, sanitized)
-            continue
-        except Exception as exc:
-            sanitized = _sanitize_error(str(exc), api_key)
-            last_error = sanitized
-            # Surface timeouts distinctly so callers can distinguish a
-            # hung request from a model/availability failure.
-            if _is_timeout(exc):
-                last_error = 'Gemini request timed out after %d ms.' % _gemini_timeout_ms()
-            logger.warning("Gemini model '%s' failed with error: %s", cand_model, sanitized)
-            continue
 
-    if response is None:
-        raise RuntimeError('Gemini OCR request failed: %s' % (last_error or 'No response'))
-
-    text = getattr(response, 'text', None)
-    if not text:
+        request_timeout_ms = min(
+            timeout_limit_ms,
+            max(1, int(remaining_seconds * 1000)),
+        )
+        attempt_start = time.monotonic()
         try:
-            text = response.candidates[0].content.parts[0].text
-        except Exception:
-            text = ''
-    text = (text or '').strip()
-    if not text:
-        raise RuntimeError('Gemini returned an empty response.')
+            with genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(
+                    timeout=request_timeout_ms,
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
+            ) as client:
+                response = client.models.generate_content(
+                    model=configured_model,
+                    contents=[
+                        types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+                        GEMINI_PROMPT,
+                    ],
+                    config=types.GenerateContentConfig(
+                        temperature=0.0,
+                        automatic_continuation=False,
+                    ),
+                )
+        except Exception as exc:
+            duration_ms = int((time.monotonic() - attempt_start) * 1000)
+            status_code = _http_status_code(exc)
+            retryable = _is_retryable_gemini_error(exc)
+            remaining_seconds = deadline - time.monotonic()
+            delay_seconds = None
+            can_retry = retryable and attempt < GEMINI_MAX_ATTEMPTS
+            if can_retry and remaining_seconds > 0:
+                delay_seconds = _retry_delay(
+                    attempt, exc, remaining_seconds
+                )
+                can_retry = delay_seconds < remaining_seconds
+            deadline_exhausted = retryable and (
+                remaining_seconds <= 0
+                or (
+                    delay_seconds is not None
+                    and delay_seconds >= remaining_seconds
+                )
+            )
+            _emit_gemini_attempt({
+                'event': 'gemini_ocr_attempt',
+                'capture_id': str(capture_id) if capture_id is not None else None,
+                'model': configured_model,
+                'attempt': attempt,
+                'max_attempts': GEMINI_MAX_ATTEMPTS,
+                'outcome': 'retry_scheduled' if can_retry else (
+                    'deadline_exceeded' if deadline_exhausted
+                    else 'failed'
+                ),
+                'duration_ms': duration_ms,
+                'timeout_ms': request_timeout_ms,
+                'error_code': status_code,
+                'http_status': status_code,
+                'error_class': type(exc).__name__,
+                'error_status': _failure_reason(exc, api_key),
+                'retryable': retryable,
+                'retry_reason': _retry_reason(exc),
+                'retry_delay_ms': (
+                    int(delay_seconds * 1000) if can_retry else None
+                ),
+            }, level=logging.WARNING)
+            if can_retry:
+                time.sleep(delay_seconds)
+                continue
+            if deadline_exhausted:
+                raise RuntimeError(
+                    'Gemini OCR could not complete within the %d-second overall deadline.'
+                    % GEMINI_OVERALL_DEADLINE_SECONDS
+                ) from None
+            if _is_timeout(exc):
+                message = 'Gemini OCR request timed out after %d attempt(s).' % attempt
+            else:
+                message = 'Gemini OCR request failed (%s) after %d attempt(s).' % (
+                    _failure_reason(exc, api_key), attempt
+                )
+            raise RuntimeError(message) from None
 
-    return {'text': text, 'engine': 'gemini', 'model': chosen_model or model}
+        text = _response_text(response)
+        usage = getattr(response, 'usage_metadata', None)
+        candidates = getattr(response, 'candidates', None) or []
+        candidate_count = len(candidates)
+        deadline_exhausted = time.monotonic() > deadline
+        resolved_model = getattr(response, 'model_version', None)
+        _emit_gemini_attempt({
+            'event': 'gemini_ocr_attempt',
+            'capture_id': str(capture_id) if capture_id is not None else None,
+            'model': configured_model,
+            'resolved_model': (
+                _sanitize_error(str(resolved_model), api_key)
+                if resolved_model is not None else None
+            ),
+            'attempt': attempt,
+            'max_attempts': GEMINI_MAX_ATTEMPTS,
+            'outcome': (
+                'deadline_exceeded' if deadline_exhausted
+                else 'success' if text else 'empty_response'
+            ),
+            'duration_ms': int((time.monotonic() - attempt_start) * 1000),
+            'timeout_ms': request_timeout_ms,
+            'http_status': None,
+            'response_id': getattr(response, 'response_id', None),
+            'candidate_count': candidate_count,
+            'finish_reason': _finish_reason(response),
+            'prompt_token_count': _metadata_value(usage, 'prompt_token_count'),
+            'candidates_token_count': _metadata_value(usage, 'candidates_token_count'),
+            'thoughts_token_count': _metadata_value(usage, 'thoughts_token_count'),
+            'cached_content_token_count': _metadata_value(
+                usage, 'cached_content_token_count'
+            ),
+            'total_token_count': _metadata_value(usage, 'total_token_count'),
+        }, level=logging.INFO if text else logging.WARNING)
+        if deadline_exhausted:
+            raise RuntimeError(
+                'Gemini OCR could not complete within the %d-second overall deadline.'
+                % GEMINI_OVERALL_DEADLINE_SECONDS
+            )
+        if not text:
+            raise RuntimeError('Gemini returned an empty response.')
+        return {'text': text, 'engine': 'gemini', 'model': configured_model}
+
+    raise RuntimeError('Gemini OCR did not complete within the retry limit.')

@@ -54,6 +54,7 @@ class LessonSession(models.Model):
         ('pending', 'Pending'),
         ('cleaning', 'Cleaning Images'),
         ('ocr', 'Performing OCR'),
+        ('awaiting_review', 'Awaiting Teacher Review'),
         ('pdf', 'Generating PDF'),
         ('email', 'Sending Email'),
         ('completed', 'Completed'),
@@ -100,6 +101,7 @@ class Capture(models.Model):
     image = models.ImageField(upload_to='board_images/')
     cleaned_image = models.ImageField(upload_to='board_cleaned/', blank=True, null=True)
     clean_ms = models.PositiveIntegerField(blank=True, null=True)
+    original_extracted_text = models.TextField(blank=True, default='')
     extracted_text = models.TextField(blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='queued')
     ocr_engine = models.CharField(max_length=20, blank=True, default='')
@@ -202,6 +204,7 @@ class ProcessingTask(models.Model):
         ('queued', 'Queued'),
         ('cleaning', 'Cleaning Images'),
         ('ocr', 'Performing OCR'),
+        ('awaiting_review', 'Awaiting Teacher Review'),
         ('pdf', 'Generating PDF'),
         ('done', 'Done'),
         ('failed', 'Failed'),

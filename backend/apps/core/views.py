@@ -36,7 +36,7 @@ from .models import Course, CourseMeeting, LessonSession, Capture, PdfDocument, 
 from .serializers import (CourseSerializer, CourseMeetingSerializer, LessonSessionSerializer,
                           CaptureSerializer, PdfDocumentSerializer, NotificationSerializer)
 from .pdf_service import build_session_pdf, build_capture_pdf
-from .ocr_service import run_ocr, run_gemini_ocr
+from .ocr_service import run_ocr, run_gemini_ocr, _sanitize_error
 from .cleaning_service import clean_for_ocr, clean_board_image, find_text_region
 from .processing_service import process_session_automatically, retry_session_processing, SessionProcessingError
 from .tasks import enqueue_process_session, enqueue_retry_session
@@ -526,14 +526,26 @@ class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
             try:
                 model_param = request.query_params.get('model')
                 kwargs = {'model': model_param} if model_param else {}
-                result = run_gemini_ocr(image_path, **kwargs)
+                result = run_gemini_ocr(
+                    image_path, capture_id=capture.id, **kwargs
+                )
             except Exception as exc:
-                logger.error('Gemini OCR failed for capture %s: %s', capture.id, exc, exc_info=True)
+                safe_error = _sanitize_error(
+                    str(exc), os.environ.get('GEMINI_API_KEY')
+                )
+                logger.error(
+                    'Gemini OCR failed for capture %s (%s)',
+                    capture.id,
+                    type(exc).__name__,
+                )
                 capture.status = 'failed'
                 capture.ocr_engine = 'gemini'
-                capture.error_message = str(exc)[:500]
+                capture.error_message = safe_error[:500]
                 capture.save(update_fields=['status', 'ocr_engine', 'error_message'])
-                return Response({'detail': f'Gemini OCR failed: {exc}'}, status=status.HTTP_502_BAD_GATEWAY)
+                return Response(
+                    {'detail': 'Gemini OCR failed: %s' % safe_error},
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
 
             elapsed_ms = int((time.time() - start_gemini) * 1000)
             if save and result['text'].strip():
@@ -1198,6 +1210,8 @@ def device_processing_status(request):
             state_str = 'queued'
         elif task.stage in ('cleaning', 'ocr', 'pdf'):
             state_str = 'processing'
+        elif task.stage == 'awaiting_review':
+            state_str = 'awaiting_review'
         elif task.stage == 'done':
             state_str = 'completed'
         elif task.stage == 'failed':

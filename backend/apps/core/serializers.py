@@ -87,6 +87,7 @@ class CaptureSerializer(serializers.ModelSerializer):
     class Meta:
         model = Capture
         fields = '__all__'
+        read_only_fields = ['original_extracted_text']
 
     def create(self, validated_data):
         # command_id and tab_id are not model fields; pop them before save

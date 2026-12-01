@@ -167,6 +167,11 @@ onMounted(fetchData)
             </div>
           </div>
           
+          <div v-else-if="processingStatus.processing_status === 'awaiting_review'" class="alert alert-info" style="margin-top:.5rem;">
+            <div><strong>OCR complete — awaiting teacher review</strong></div>
+            <div style="font-size:.8125rem; margin-top:.25rem;">No final PDF has been generated.</div>
+          </div>
+
           <div v-else-if="processingStatus.processing_status === 'completed'" class="alert alert-success" style="margin-top:.5rem;">
             <div><strong>Processing Completed Successfully</strong></div>
             <div style="font-size:.8125rem; margin-top:.25rem;">
