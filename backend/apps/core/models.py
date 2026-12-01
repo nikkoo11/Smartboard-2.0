@@ -243,7 +243,7 @@ class StudentProfile(models.Model):
         on_delete=models.CASCADE,
         related_name='student_profile',
     )
-    student_id = models.CharField(max_length=50, unique=True)
+    student_id = models.CharField(max_length=50, unique=True, null=True, blank=True)
     program = models.CharField(max_length=100, blank=True, default='')
     year_level = models.CharField(max_length=50, blank=True, default='')
     section = models.CharField(max_length=100, blank=True, default='')
@@ -264,7 +264,7 @@ class StudentProfile(models.Model):
         ]
 
     def __str__(self):
-        return f'{self.student_id} - {self.user.username}'
+        return f'{self.student_id or "-"} - {self.user.username}'
 
 
 def generate_registration_code():

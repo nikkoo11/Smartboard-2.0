@@ -139,6 +139,13 @@ const unsigned long PROCESSING_POLL_INTERVAL_MS = 2000;
 int   captureCount = 0;
 int   pendingCommandAgeSeconds = -1;
 bool  captureCommandPending = false;  // true while a capture command is unresolved
+// Unresolved-command info reported by the backend (device/status).
+// 'unresolved_command' is true while a command is pending OR processing.
+// 'Known' distinguishes a real false from a missing field (old backend),
+// so we can fall back to the age heuristic when the field is absent.
+bool  captureCommandUnresolved = false;
+bool  captureCommandUnresolvedKnown = false;
+bool  captureCommandUnresolvedPending = false;  // unresolved AND still 'pending' (unclaimed)
 
 // Button state tracking
 bool stableButtonState = HIGH;
@@ -147,6 +154,99 @@ unsigned long lastDebounceTime = 0;
 unsigned long pressStartTime = 0;
 bool longPressHandled = false;
 bool processingLock = false;
+
+// =====================================================
+// 6b. WI-FI CONNECTION STATE MACHINE (non-blocking, event-driven)
+// =====================================================
+//
+// States:
+//   IDLE       -> not connected, no attempt running
+//   CONNECTING -> WiFi.begin() issued, waiting for a WiFi event or timeout
+//   CONNECTED  -> link is up (GOT_IP seen)
+//   FAILED     -> attempt concluded; wait retry interval, then retry
+//
+// Auto-reconnect is DISABLED so the driver performs exactly one attempt per
+// WiFi.begin() and then goes idle. A new WiFi.begin() is only issued from
+// IDLE/FAILED (i.e. after a DISCONNECTED event or a timeout that already
+// stopped the driver), never while the driver is still connecting. This
+// prevents both the "wifi:sta is connecting, return error" condition and the
+// premature failure that came from polling WiFi.status().
+
+enum WifiConnState {
+  WIFI_STATE_IDLE,
+  WIFI_STATE_CONNECTING,
+  WIFI_STATE_CONNECTED,
+  WIFI_STATE_FAILED
+};
+
+WifiConnState wifiState = WIFI_STATE_IDLE;
+unsigned long wifiAttemptStart = 0;
+unsigned long wifiRetryAt = 0;
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;  // abort a stuck attempt after 15s
+const unsigned long WIFI_RETRY_INTERVAL_MS  = 10000;  // wait 10s before retrying a failure
+
+// Flags written by the async Wi-Fi event handler (volatile: touched in ISR/task ctx).
+volatile bool     wifiGotIp        = false;
+volatile bool     wifiDisconnected = false;
+volatile bool     wifiStaStarted   = false;
+volatile uint8_t  wifiLastReason   = 0;
+
+// Human-readable mapping for the common ESP-IDF wifi_err_reason_t codes.
+static const char* wifiReasonText(uint8_t reason) {
+  switch (reason) {
+    case 1:   return "UNSPECIFIED";
+    case 2:   return "AUTH_EXPIRE";
+    case 3:   return "AUTH_LEAVE";
+    case 4:   return "ASSOC_EXPIRE";
+    case 5:   return "ASSOC_TOOMANY";
+    case 6:   return "NOT_AUTHED";
+    case 7:   return "NOT_ASSOCED";
+    case 8:   return "NO_AP_FOUND";
+    case 9:   return "AUTH_FAIL";
+    case 10:  return "ASSOC_FAIL";
+    case 11:  return "HANDSHAKE_TIMEOUT";
+    case 13:  return "BEACON_TIMEOUT";
+    case 15:  return "NO_AP_FOUND";
+    case 201: return "NO_AP_FOUND";
+    case 202: return "AUTH_FAIL";
+    case 203: return "ASSOC_FAIL";
+    case 204: return "HANDSHAKE_TIMEOUT";
+    case 205: return "CONNECTION_FAIL";
+    default:  return "UNKNOWN";
+  }
+}
+
+// Wi-Fi event callback (registered once in setup).
+static void onWifiEvent(arduino_event_t *event) {
+  if (!event) return;
+  switch (event->event_id) {
+    case ARDUINO_EVENT_WIFI_STA_START:
+      wifiStaStarted = true;
+      Serial.println("[WiFi] STA started (driver connecting).");
+      break;
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+      Serial.println("[WiFi] STA associated with AP (link up).");
+      break;
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      wifiGotIp = true;
+      Serial.print("[WiFi] GOT_IP: ");
+      Serial.println(WiFi.localIP());
+      break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+      wifiLastReason = event->event_info.wifi_sta_disconnected.reason;
+      wifiDisconnected = true;
+      wifiGotIp = false;
+      Serial.print("[WiFi] DISCONNECTED reason=");
+      Serial.print((unsigned int)wifiLastReason);
+      Serial.print(" (");
+      Serial.print(wifiReasonText(wifiLastReason));
+      Serial.println(")");
+      break;
+    }
+    default:
+      break;
+  }
+}
 
 // =====================================================
 // 7. HELPER: TEXT WIDTH (for centering)
@@ -301,30 +401,125 @@ static void updateDashboard() {
 // 10. NETWORK MONITORING (non-blocking)
 // =====================================================
 
-static bool checkWiFiStatus() {
-  bool nowConnected = (WiFi.status() == WL_CONNECTED);
-  if (nowConnected != wifiConnected) {
-    wifiConnected = nowConnected;
-    if (nowConnected) {
-      Serial.println("Wi-Fi connected.");
-    } else {
-      Serial.println("Wi-Fi disconnected.");
-      serverReachable = false;
-      serverAuthFailed = false;
-      serverFailureCount = 0;
-    }
+// Human-readable Wi-Fi authentication type for scan diagnostics.
+static const char* wifiAuthText(wifi_auth_mode_t auth) {
+  switch (auth) {
+    case WIFI_AUTH_OPEN:            return "OPEN";
+    case WIFI_AUTH_WEP:             return "WEP";
+    case WIFI_AUTH_WPA_PSK:         return "WPA_PSK";
+    case WIFI_AUTH_WPA2_PSK:        return "WPA2_PSK";
+    case WIFI_AUTH_WPA_WPA2_PSK:    return "WPA_WPA2_PSK";
+    case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2_ENTERPRISE";
+    case WIFI_AUTH_WPA3_PSK:        return "WPA3_PSK";
+    case WIFI_AUTH_WPA2_WPA3_PSK:   return "WPA2_WPA3_PSK";
+    default:                        return "UNKNOWN";
   }
-  return wifiConnected;
 }
 
-static void attemptWiFiReconnect() {
-  static unsigned long lastAttempt = 0;
-  const unsigned long RECONNECT_INTERVAL_MS = 5000;
-  if (wifiConnected) return;
-  if (millis() - lastAttempt < RECONNECT_INTERVAL_MS) return;
-  lastAttempt = millis();
-  Serial.println("Reconnecting to Wi-Fi...");
-  WiFi.reconnect();
+// One-shot 2.4 GHz scan. Run once in setup BEFORE the first connection
+// attempt (blocking scan is acceptable there; never while connecting).
+// Prints each detected network and whether the configured SSID is present.
+static void scanWifiNetworks() {
+  Serial.println("[WiFi] Scanning for 2.4 GHz networks...");
+  int n = WiFi.scanNetworks();
+  if (n <= 0) {
+    Serial.println("[WiFi] Scan found no networks (none in range, or scan failed).");
+    return;
+  }
+  Serial.printf("[WiFi] Detected %d network(s):\n", n);
+  bool configuredFound = false;
+  for (int i = 0; i < n; i++) {
+    String ssid    = WiFi.SSID(i);
+    int32_t rssi   = WiFi.RSSI(i);
+    int32_t channel = WiFi.channel(i);
+    wifi_auth_mode_t auth = WiFi.encryptionType(i);
+    Serial.printf("  %d) \"%s\"  RSSI=%d dBm  ch=%d  auth=%s\n",
+                  i + 1, ssid.c_str(), (int)rssi, (int)channel, wifiAuthText(auth));
+    if (ssid == WIFI_SSID) configuredFound = true;
+  }
+  WiFi.scanDelete();
+
+  if (configuredFound) {
+    Serial.printf("[WiFi] Configured SSID \"%s\" WAS found in the 2.4 GHz scan.\n", WIFI_SSID);
+  } else {
+    Serial.printf("[WiFi] Configured SSID \"%s\" was NOT found in the 2.4 GHz scan.\n", WIFI_SSID);
+    Serial.println("[WiFi] The ESP32-S3 only supports 2.4 GHz (802.11 b/g/n). A 5 GHz-only SSID (e.g. a name ending in \"_5G\") cannot be detected.");
+    Serial.println("[WiFi] Set WIFI_SSID in secrets.h to the 2.4 GHz network name, then reflash.");
+  }
+}
+
+// Issue a single connection attempt. The caller guarantees the driver is idle
+// (auto-reconnect is off, so a concluded attempt leaves the driver idle).
+// We do NOT call WiFi.disconnect() here: that would fire an async DISCONNECTED
+// event and could race the new attempt. Instead the state machine only reaches
+// this point after a DISCONNECTED event or a timeout that already stopped it.
+static void wifiBeginAttempt() {
+  wifiGotIp = false;
+  wifiDisconnected = false;
+  wifiStaStarted = false;
+  wifiLastReason = 0;
+  Serial.println("Starting Wi-Fi connection attempt...");
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  wifiState = WIFI_STATE_CONNECTING;
+  wifiAttemptStart = millis();
+}
+
+// Non-blocking, event-driven Wi-Fi state machine. Call every loop iteration.
+static void maintainWiFi() {
+  switch (wifiState) {
+    case WIFI_STATE_CONNECTING:
+      if (wifiGotIp) {
+        wifiState = WIFI_STATE_CONNECTED;
+        wifiConnected = true;
+        Serial.println("Wi-Fi connected.");
+        Serial.print("ESP32 IP: ");
+        Serial.println(WiFi.localIP());
+        Serial.print("Gateway:  ");
+        Serial.println(WiFi.gatewayIP());
+      } else if (wifiDisconnected) {
+        // The attempt concluded (auto-reconnect off => driver is now idle).
+        wifiDisconnected = false;
+        wifiState = WIFI_STATE_FAILED;
+        wifiRetryAt = millis() + WIFI_RETRY_INTERVAL_MS;
+        if (wifiLastReason == 8 || wifiLastReason == 15 || wifiLastReason == 201) {
+          Serial.println("Wi-Fi: access point not found. Check the SSID and use a 2.4 GHz network (ESP32-S3 has no 5 GHz radio).");
+        } else if (wifiLastReason == 9 || wifiLastReason == 202) {
+          Serial.println("Wi-Fi: authentication failed. Check the Wi-Fi password.");
+        } else if (wifiLastReason == 11 || wifiLastReason == 204) {
+          Serial.println("Wi-Fi: handshake timeout. Check signal strength / router load.");
+        }
+      } else if (millis() - wifiAttemptStart >= WIFI_CONNECT_TIMEOUT_MS) {
+        // No event within the timeout: force the driver to stop, then retry later.
+        Serial.println("Wi-Fi connection timeout; stopping driver.");
+        WiFi.disconnect();
+        wifiState = WIFI_STATE_FAILED;
+        wifiRetryAt = millis() + WIFI_RETRY_INTERVAL_MS;
+      }
+      // still connecting and no event yet -> stay non-blocking
+      break;
+
+    case WIFI_STATE_FAILED:
+      if (millis() >= wifiRetryAt) {
+        Serial.println("Retrying Wi-Fi connection...");
+        wifiBeginAttempt();
+      }
+      break;
+
+    case WIFI_STATE_CONNECTED:
+      // A DISCONNECTED event clears wifiConnected; react to the drop here.
+      if (!wifiConnected) {
+        serverReachable = false;
+        serverAuthFailed = false;
+        serverFailureCount = 0;
+        wifiState = WIFI_STATE_FAILED;
+        wifiRetryAt = millis() + WIFI_RETRY_INTERVAL_MS;
+      }
+      break;
+
+    case WIFI_STATE_IDLE:
+    default:
+      break;
+  }
 }
 
 // Returns: 0 = ok/reachable, 1 = timeout/refused, 2 = auth failed, 3 = server error
@@ -336,8 +531,8 @@ static int pollDeviceStatus(int& outCaptureCount, int& outPendingAgeSeconds) {
                String(API_BASE_PATH) + "/device/status/";
   http.begin(url);
   http.addHeader("Authorization", String("Token ") + DEVICE_TOKEN);
-  http.setConnectTimeout(1500);
-  http.setTimeout(2000);
+  http.setConnectTimeout(2000);
+  http.setTimeout(2500);
 
   int statusCode = http.GET();
   String response = (statusCode > 0) ? http.getString() : "";
@@ -361,6 +556,11 @@ static int pollDeviceStatus(int& outCaptureCount, int& outPendingAgeSeconds) {
 
   outCaptureCount = 0;
   outPendingAgeSeconds = -1;
+
+  // Reset per-poll unresolved info; repopulated from the response below.
+  captureCommandUnresolved = false;
+  captureCommandUnresolvedKnown = false;
+  captureCommandUnresolvedPending = false;
 
   int ccIdx = response.indexOf("\"capture_count\":");
   if (ccIdx >= 0) {
@@ -392,6 +592,26 @@ static int pollDeviceStatus(int& outCaptureCount, int& outPendingAgeSeconds) {
     }
   }
 
+  // Unresolved-command flag + status (additive fields; absent on old backend).
+  // Parse the boolean value positionally (tolerant of optional whitespace)
+  // so a completed command (unresolved_command:false) is recognised reliably.
+  int ucIdx = response.indexOf("\"unresolved_command\":");
+  if (ucIdx >= 0) {
+    captureCommandUnresolvedKnown = true;
+    int v = ucIdx + 20;  // length of "\"unresolved_command\":"
+    while (v < (int)response.length() && response[v] == ' ') v++;
+    captureCommandUnresolved = (v < (int)response.length() && response[v] == 't');
+  }
+  int usIdx = response.indexOf("\"unresolved_command_status\":");
+  if (usIdx >= 0) {
+    int v = usIdx + 28;  // length of "\"unresolved_command_status\":"
+    while (v < (int)response.length() && response[v] == ' ') v++;
+    captureCommandUnresolvedPending =
+        (v < (int)response.length() && response[v] == '"' &&
+         response.indexOf("\"pending\"", v) >= 0 &&
+         response.indexOf("\"pending\"", v) < v + 12);
+  }
+
   return 0;
 }
 
@@ -403,8 +623,8 @@ static void pollProcessingStatus(String& outStageDetail, String& outErrorSummary
                String(API_BASE_PATH) + "/device/processing-status/";
   http.begin(url);
   http.addHeader("Authorization", String("Token ") + DEVICE_TOKEN);
-  http.setConnectTimeout(1500);
-  http.setTimeout(2000);
+  http.setConnectTimeout(2000);
+  http.setTimeout(2500);
 
   int statusCode = http.GET();
   String response = (statusCode > 0) ? http.getString() : "";
@@ -459,6 +679,12 @@ static void sendCaptureRequest() {
 
   if (statusCode == 201) {
     Serial.println("SUCCESS: Capture command queued.");
+    currentScreen = SCREEN_CAPTURE_SENT;
+    captureCommandPending = true;
+  } else if (statusCode == 200) {
+    // A command is already unresolved (pending or processing). This is a
+    // valid in-progress response, NOT a failure: keep waiting for it.
+    Serial.println("Capture already in progress; waiting for it to finish.");
     currentScreen = SCREEN_CAPTURE_SENT;
     captureCommandPending = true;
   } else if (statusCode == 401) {
@@ -552,8 +778,32 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.println("Wi-Fi connection started (non-blocking).");
+  // One attempt per begin(): the state machine owns all retries. This stops
+  // the driver from auto-reconnecting in the background (which is what left
+  // it in CONNECTING and caused "sta is connecting, return error").
+  WiFi.setAutoReconnect(false);
+  // Register event callbacks for connect/disconnect reason logging.
+  WiFi.onEvent(onWifiEvent);
+
+  // Configure the static IP BEFORE the first connection attempt.
+  // 192.168.0.103 is the ESP32's own address; DJANGO_HOST (in secrets.h)
+  // is 192.168.0.112, the actual IP of the laptop running the Django backend.
+  IPAddress local_IP(192, 168, 0, 103);
+  IPAddress gateway(192, 168, 0, 1);
+  IPAddress subnet(255, 255, 255, 0);
+  IPAddress primaryDNS(192, 168, 0, 1);
+  if (WiFi.config(local_IP, gateway, subnet, primaryDNS)) {
+    Serial.println("Static IP configured: 192.168.0.103 (gateway 192.168.0.1).");
+  } else {
+    Serial.println("ERROR: Static IP configuration failed.");
+  }
+
+  // One-shot 2.4 GHz scan for diagnostics (before connecting; not repeated
+  // while a connection attempt is active).
+  scanWifiNetworks();
+
+  // Kick off the first connection attempt (non-blocking state machine).
+  wifiBeginAttempt();
 
   Serial.println("Firmware setup completed.");
 }
@@ -563,7 +813,7 @@ void setup() {
 // =====================================================
 
 void loop() {
-  checkWiFiStatus();
+  maintainWiFi();
 
   // Transition out of NO_WIFI/BOOT when Wi-Fi connects
   if (wifiConnected &&
@@ -572,7 +822,6 @@ void loop() {
   }
 
   if (!wifiConnected) {
-    attemptWiFiReconnect();
     if (currentScreen != SCREEN_NO_WIFI) {
       currentScreen = SCREEN_NO_WIFI;
     }
@@ -608,8 +857,14 @@ void loop() {
         if (!longPressHandled) {
           unsigned long pressDuration = millis() - pressStartTime;
           if (pressDuration < LONG_PRESS_MS) {
-            if (currentScreen == SCREEN_READY || currentScreen == SCREEN_NO_BROWSER) {
-              if (!captureCommandPending) {
+            if (currentScreen == SCREEN_READY || currentScreen == SCREEN_NO_BROWSER ||
+                currentScreen == SCREEN_CAPTURE_SENT) {
+              // In CAPTURE_SENT a short press re-sends the request: the
+              // backend answers 200 if a command is still unresolved (stay in
+              // CAPTURE_SENT) or 201 once the previous one completed (start a
+              // new capture). This lets the user recover and take the next
+              // capture without being permanently stuck.
+              if (currentScreen == SCREEN_CAPTURE_SENT || !captureCommandPending) {
                 sendCaptureRequest();
               }
             } else if (currentScreen == SCREEN_NO_SESSION) {
@@ -649,7 +904,10 @@ void loop() {
 
     if (statusResult == 1) {
       serverFailureCount++;
-      if (serverFailureCount >= 2) {
+      // Require several consecutive failures before declaring the server
+      // offline, so a single temporary network/timeout blip does not flip
+      // the LCD to SERVER OFFLINE.
+      if (serverFailureCount >= 3) {
         serverReachable = false;
         if (currentScreen != SCREEN_SERVER_OFFLINE) {
           currentScreen = SCREEN_SERVER_OFFLINE;
@@ -678,17 +936,25 @@ void loop() {
         currentScreen = SCREEN_READY;
       }
 
-      // Transition out of CAPTURE_SENT when the command is resolved
-      // (no pending commands remain). pending_command_age_seconds is null
-      // (-1) when no pending commands exist.
-      if (captureCommandPending && pendingCommandAgeSeconds < 0) {
+      // Transition out of CAPTURE_SENT only when the backend confirms that
+      // NO capture command remains unresolved (pending OR processing).
+      // Prefer the explicit 'unresolved_command' flag; fall back to the age
+      // heuristic (age < 0 means no unresolved command) for old backends.
+      bool unresolved = captureCommandUnresolvedKnown
+                            ? captureCommandUnresolved
+                            : (pendingCommandAgeSeconds >= 0);
+      if (captureCommandPending && !unresolved) {
         captureCommandPending = false;
         if (currentScreen == SCREEN_CAPTURE_SENT) {
           currentScreen = SCREEN_READY;
         }
       }
 
-      if (pendingCommandAgeSeconds > 10) {
+      // NO_BROWSER only when the unresolved command is still 'pending'
+      // (unclaimed) and older than 15s (the frontend polls every 5s, so this
+      // allows a few poll cycles). A 'processing' command means a browser tab
+      // has already claimed it, so it is not "no browser".
+      if (captureCommandUnresolvedPending && pendingCommandAgeSeconds > 15) {
         if (currentScreen != SCREEN_NO_BROWSER) {
           currentScreen = SCREEN_NO_BROWSER;
         }

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onMounted, watch, onBeforeUnmount, computed } from 'vue'
+import { ref, onMounted, watch, onBeforeUnmount, computed, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, request } from '../services/api.js'
 import { Play, Square, Wifi, WifiOff } from 'lucide-vue-next'
@@ -64,7 +64,11 @@ const file            = ref(null)
 const preview         = ref('')
 const cameraOpen      = ref(false)
 const cameraError     = ref('')
+const cameraStatus    = ref('')
+const cameraInitializing = ref(false)
 const videoEl         = ref(null)
+const availableCameras = ref([])
+const selectedCameraId = ref('')
 let cameraStream      = null
 const cleaning        = ref({})
 const cleanMsg        = ref({})
@@ -367,26 +371,104 @@ async function fetchCaptures(id, silent = false) {
   }
 }
 
+async function listCameras() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices()
+    const cams = devices
+      .filter(d => d.kind === 'videoinput')
+      .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Camera ${i + 1}` }))
+    availableCameras.value = cams
+    // If the previously selected camera disappeared, fall back to default.
+    if (selectedCameraId.value && !cams.some(c => c.deviceId === selectedCameraId.value)) {
+      selectedCameraId.value = ''
+    }
+  } catch {
+    // Ignore enumeration errors; getUserMedia surfaces the real problem.
+  }
+}
+
+function describeCameraError(e) {
+  const name = e && e.name ? e.name : ''
+  switch (name) {
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return 'Camera permission was denied. Allow camera access in your browser and try again.'
+    case 'NotFoundError':
+    case 'DevicesNotFoundError':
+      return 'No camera was found. Connect a USB webcam and try again.'
+    case 'NotReadableError':
+    case 'TrackStartError':
+      return 'The camera could not be started. It may be in use by another application.'
+    case 'OverconstrainedError':
+    case 'ConstraintNotSatisfiedError':
+      return 'The selected camera is not available. Choose a different camera and try again.'
+    default:
+      return e && e.message ? e.message : 'Camera permission denied or unavailable.'
+  }
+}
+
+function onCameraEnded() {
+  // The underlying device was unplugged or the track ended unexpectedly.
+  if (!cameraStream) return
+  cameraError.value = 'Camera disconnected. Reconnect the webcam and start the camera again.'
+  stopCamera()
+}
+
 async function openCamera() {
   cameraError.value = ''
+  cameraStatus.value = ''
+
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    cameraError.value = 'Camera is not supported in this browser.'
+    cameraError.value = 'Camera is not supported in this browser. Use a modern browser on HTTPS or localhost.'
     return
   }
+
+  // Never start a second stream while one is already running or initializing.
+  if (cameraStream || cameraInitializing.value) return
+
+  cameraInitializing.value = true
+  cameraStatus.value = 'Requesting camera access…'
+
+  const constraints = {
+    video: selectedCameraId.value
+      ? { deviceId: { exact: selectedCameraId.value } }
+      : true,
+    audio: false,
+  }
+
   try {
-    // Request any available video device (works with laptop built-in
-    // camera and USB webcam alike; no hardcoded deviceId or facingMode)
-    cameraStream = await navigator.mediaDevices.getUserMedia({ video: true })
+    cameraStream = await navigator.mediaDevices.getUserMedia(constraints)
     cameraOpen.value = true
+
+    // The <video> element is rendered by v-if="cameraOpen", so wait for the
+    // DOM to update before grabbing the ref and attaching the stream. Without
+    // this the ref is still null and the preview stays blank.
+    await nextTick()
+
     if (videoEl.value) {
       videoEl.value.srcObject = cameraStream
-      // Ensure the video starts playing; autoplay attribute alone may not
-      // trigger when srcObject is assigned after the element is mounted.
-      await videoEl.value.play()
+      try { await videoEl.value.play() } catch (e) { /* muted+playsinline usually allows autoplay */ }
     }
+
+    // Detect the device being unplugged mid-session.
+    const track = cameraStream.getVideoTracks()[0]
+    if (track) track.addEventListener('ended', onCameraEnded)
+
+    cameraInitializing.value = false
+    cameraStatus.value = 'Camera connected — live preview active'
+
+    // Labels/ids are only reliable after permission is granted.
+    await listCameras()
   } catch (e) {
-    cameraError.value = e && e.message ? e.message : 'Camera permission denied or unavailable.'
-    stopCamera()
+    cameraInitializing.value = false
+    cameraOpen.value = false
+    if (cameraStream) {
+      cameraStream.getTracks().forEach(t => t.stop())
+      cameraStream = null
+    }
+    cameraStatus.value = ''
+    cameraError.value = describeCameraError(e)
   }
 }
 
@@ -396,27 +478,50 @@ function stopCamera() {
     cameraStream = null
   }
   cameraOpen.value = false
+  cameraInitializing.value = false
+  cameraStatus.value = ''
   if (videoEl.value) videoEl.value.srcObject = null
 }
 
 function cancelCamera() { stopCamera() }
 
-async function captureFrame(commandId) {
-  if (!videoEl.value) return
-  const video = videoEl.value
-  const canvas = document.createElement('canvas')
-  canvas.width = video.videoWidth || 640
-  canvas.height = video.videoHeight || 480
-  const ctx = canvas.getContext('2d')
-  ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-  canvas.toBlob(async (blob) => {
-    if (!blob) { cameraError.value = 'Failed to capture frame.'; return }
-    const f = new File([blob], 'camera-capture.jpg', { type: 'image/jpeg' })
-    file.value = f
-    preview.value = URL.createObjectURL(f)
-    stopCamera()
-    await upload(commandId)
-  }, 'image/jpeg', 0.92)
+function captureFrame(commandId) {
+  return new Promise((resolve, reject) => {
+    if (!videoEl.value || !cameraStream) {
+      cameraError.value = 'Camera is not ready.'
+      reject(new Error('Camera is not ready.'))
+      return
+    }
+    const video = videoEl.value
+    const canvas = document.createElement('canvas')
+    canvas.width = video.videoWidth || 640
+    canvas.height = video.videoHeight || 480
+    const ctx = canvas.getContext('2d')
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+    canvas.toBlob(async (blob) => {
+      if (!blob) {
+        cameraError.value = 'Failed to capture frame.'
+        reject(new Error('Failed to capture frame.'))
+        return
+      }
+      try {
+        const f = new File([blob], 'camera-capture.jpg', { type: 'image/jpeg' })
+        file.value = f
+        preview.value = URL.createObjectURL(f)
+        // Release the webcam as soon as the frame is captured; the upload
+        // below does not need the live stream.
+        stopCamera()
+        // upload() resolves only after the image POST and the backend
+        // capture-command completion both finish (or it marks the command
+        // failed internally). Awaiting it keeps the processing lock held
+        // until the command is truly resolved.
+        await upload(commandId)
+        resolve()
+      } catch (e) {
+        reject(e)
+      }
+    }, 'image/jpeg', 0.92)
+  })
 }
 
 function retake() {
@@ -564,12 +669,21 @@ async function upload(commandId) {
     if (tabId.value) fd.append('tab_id', tabId.value)
     const created = await api.createCapture(fd)
 
-    // Mark the CaptureCommand as completed after successful image upload
+    // Mark the CaptureCommand as completed after successful image upload.
+    // Retry once on a transient failure; if it still fails, mark the command
+    // failed so it reaches a terminal state and the ESP32 is not left stuck
+    // on CAPTURE SENT (a 'processing' command counts as unresolved forever).
     if (commandId) {
-      try {
-        await api.completeCaptureCommand(commandId, created.id)
-      } catch (e) {
-        // Command may already be completed (idempotent) — not critical
+      let completed = false
+      for (let attempt = 0; attempt < 2 && !completed; attempt++) {
+        try {
+          await api.completeCaptureCommand(commandId, created.id)
+          completed = true
+        } catch (e) {
+          if (attempt === 1) {
+            try { await api.failCaptureCommand(commandId, 'Command completion failed after upload') } catch {}
+          }
+        }
       }
     }
 
@@ -814,6 +928,7 @@ onBeforeUnmount(() => {
 })
 onMounted(async () => {
   await loadAllSessions()
+  listCameras()
   const q = route.query.session
   if (q) {
     const exists = sessions.value.some(s => String(s.id) === String(q))
@@ -892,14 +1007,27 @@ onMounted(async () => {
     <!-- Upload + Finalize -->
     <div v-if="selectedSession" class="card mb-4">
       <div style="display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; margin-bottom:.75rem;">
-        <button class="btn btn-secondary btn-sm" @click="openCamera" :disabled="cameraOpen || uploading">Scan with Camera</button>
-        <button v-if="cameraOpen" class="btn btn-primary btn-sm" @click="captureFrame">Capture Whiteboard</button>
-        <button v-if="cameraOpen" class="btn btn-secondary btn-sm" @click="cancelCamera">Cancel Camera</button>
-        <button v-if="file && preview && !cameraOpen" class="btn btn-secondary btn-sm" @click="retake">Retake</button>
+        <button v-if="!cameraOpen && !cameraInitializing" class="btn btn-secondary btn-sm" @click="openCamera" :disabled="uploading">Start Camera</button>
+        <button v-if="cameraInitializing" class="btn btn-secondary btn-sm" disabled>
+          <span class="spinner" style="width:12px;height:12px;border-width:2px;"></span>Starting…
+        </button>
+        <button v-if="cameraOpen" class="btn btn-primary btn-sm" @click="captureFrame()">Capture Whiteboard</button>
+        <button v-if="cameraOpen" class="btn btn-secondary btn-sm" @click="cancelCamera">Stop Camera</button>
+        <button v-if="file && preview && !cameraOpen && !cameraInitializing" class="btn btn-secondary btn-sm" @click="retake">Retake</button>
+        <select
+          v-if="availableCameras.length > 1 && !cameraOpen && !cameraInitializing"
+          v-model="selectedCameraId"
+          style="width:auto; min-width:180px; max-width:280px;"
+          title="Select camera"
+        >
+          <option value="">Default camera</option>
+          <option v-for="(cam, i) in availableCameras" :key="cam.deviceId || ('cam-' + i)" :value="cam.deviceId">{{ cam.label }}</option>
+        </select>
       </div>
+      <div v-if="cameraStatus" class="alert alert-info" style="margin-bottom:.75rem;">{{ cameraStatus }}</div>
       <div v-if="cameraError" class="alert alert-error" style="margin-bottom:.75rem;">{{ cameraError }}</div>
       <div v-if="cameraOpen" style="margin-bottom:.75rem; text-align:center;">
-        <video ref="videoEl" autoplay playsinline muted style="max-width:100%; border-radius:.5rem; border:1px solid var(--border);"></video>
+        <video ref="videoEl" autoplay playsinline muted style="max-width:100%; max-height:60vh; border-radius:.5rem; border:1px solid var(--border); background:#000;"></video>
       </div>
       <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.75rem; margin-bottom:1rem;">
         <h2 style="font-size:.9375rem; margin:0;">Upload Image</h2>

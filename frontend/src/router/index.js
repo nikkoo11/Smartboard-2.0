@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import Dashboard from '../views/Overview.vue'
 import Login from '../views/Login.vue'
+import RegisterChoose from '../views/RegisterChoose.vue'
 import RegisterStudent from '../views/RegisterStudent.vue'
 import RegisterTeacher from '../views/RegisterTeacher.vue'
 import StudentDashboard from '../views/StudentDashboard.vue'
@@ -24,9 +25,10 @@ import { useAuth } from '../composables/useAuth.js'
 // decides what each account can really see or change.
 const routes = [
   { path: '/', redirect: '/dashboard' },
-  { path: '/login', component: Login },
-  { path: '/register/student', component: RegisterStudent },
-  { path: '/register/teacher', component: RegisterTeacher },
+  { path: '/login', component: Login, meta: { public: true } },
+  { path: '/register', component: RegisterChoose, meta: { public: true } },
+  { path: '/register/student', component: RegisterStudent, meta: { public: true } },
+  { path: '/register/teacher', component: RegisterTeacher, meta: { public: true } },
   // Role-specific dashboards
   { path: '/dashboard', component: Dashboard, meta: { roles: ['admin', 'teacher'] } },
   { path: '/student', component: StudentDashboard, meta: { roles: ['student'] } },
@@ -76,14 +78,19 @@ function rolePath(role, teacherApprovalStatus) {
   return '/login'
 }
 
+const PUBLIC_ROUTES = new Set(['/login', '/register', '/register/student', '/register/teacher', '/pending-approval', '/application-rejected'])
+const GUEST_ONLY_ROUTES = new Set(['/login', '/register', '/register/student', '/register/teacher'])
+
 router.beforeEach(async (to) => {
   await ensureHydrated()
   const { isAuthenticated, role, teacherApprovalStatus } = useAuth()
 
-  if (to.path === '/login') {
-    if (isAuthenticated.value) {
-      const redirect = to.query.redirect
-      return isInternalRedirect(redirect) ? redirect : rolePath(role.value, teacherApprovalStatus.value)
+  // Public routes: no authentication required.
+  if (PUBLIC_ROUTES.has(to.path)) {
+    if (isAuthenticated.value && GUEST_ONLY_ROUTES.has(to.path)) {
+      const redirect = to.path === '/login' ? to.query.redirect : null
+      const target = isInternalRedirect(redirect) ? redirect : rolePath(role.value, teacherApprovalStatus.value)
+      return target === to.path ? true : target
     }
     return true
   }

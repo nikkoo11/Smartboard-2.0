@@ -2,108 +2,122 @@
   <div class="login-page">
     <!-- Login form panel -->
     <div class="login-card">
-      <h2 class="login-heading">Welcome back</h2>
-      <p class="login-sub">Sign in to continue to SmartBoard.</p>
+      <!-- App brand -->
+      <div class="login-brand">
+        <div class="login-brand-icon" aria-hidden="true">
+          <Monitor :size="20" />
+        </div>
+        <div class="login-brand-name">SmartBoard</div>
+      </div>
 
-        <!-- Student / Teacher toggle -->
-        <div class="role-toggle">
-          <button
-            type="button"
-            class="role-btn"
-            :class="{ 'role-btn-active': loginRole === 'student' }"
-            @click="loginRole = 'student'"
-            aria-pressed="loginRole === 'student'"
-            aria-label="Student"
-          >
-            Student
-          </button>
-          <button
-            type="button"
-            class="role-btn"
-            :class="{ 'role-btn-active': loginRole === 'teacher' }"
-            @click="loginRole = 'teacher'"
-            aria-pressed="loginRole === 'teacher'"
-            aria-label="Teacher"
-          >
-            Teacher
-          </button>
+      <!-- Heading -->
+      <h2 class="login-heading">Log in to your SmartBoard account</h2>
+
+      <!-- Account created notice (shown after student registration) -->
+      <div v-if="accountCreated" class="login-notice" role="status">
+        Account created. Please log in.
+      </div>
+
+      <!-- Student / Teacher toggle -->
+      <div class="role-toggle">
+        <button
+          type="button"
+          class="role-btn"
+          :class="{ 'role-btn-active': loginRole === 'student' }"
+          @click="loginRole = 'student'"
+          :aria-pressed="loginRole === 'student'"
+          aria-label="Student"
+        >
+          Student
+        </button>
+        <button
+          type="button"
+          class="role-btn"
+          :class="{ 'role-btn-active': loginRole === 'teacher' }"
+          @click="loginRole = 'teacher'"
+          :aria-pressed="loginRole === 'teacher'"
+          aria-label="Teacher"
+        >
+          Teacher
+        </button>
+      </div>
+
+      <form @submit.prevent="handleSubmit" class="login-form" novalidate>
+        <div class="field">
+          <label for="email" class="field-label">Email address</label>
+          <div class="field-input-wrapper">
+            <span class="field-icon" aria-hidden="true">
+              <Mail :size="18" />
+            </span>
+            <input
+              id="email"
+              v-model="email"
+              type="email"
+              name="username"
+              autocomplete="email"
+              required
+              class="field-input"
+              :disabled="loading"
+              placeholder="Enter your email address"
+            />
+          </div>
         </div>
 
-        <form @submit.prevent="handleSubmit" class="login-form" novalidate>
-          <div class="field">
-            <label for="email" class="field-label">Email Address</label>
-            <div class="field-input-wrapper">
-              <span class="field-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
-              </span>
-              <input
-                id="email"
-                v-model="email"
-                type="email"
-                name="username"
-                autocomplete="email"
-                required
-                class="field-input"
-                :disabled="loading"
-                placeholder="Enter your email address"
-              />
-            </div>
+        <div class="field">
+          <label for="password" class="field-label">Password</label>
+          <div class="field-input-wrapper">
+            <span class="field-icon" aria-hidden="true">
+              <Lock :size="18" />
+            </span>
+            <input
+              id="password"
+              v-model="password"
+              :type="showPassword ? 'text' : 'password'"
+              name="password"
+              autocomplete="current-password"
+              required
+              class="field-input field-input-with-toggle"
+              :disabled="loading"
+              placeholder="Enter your password"
+            />
+            <button
+              type="button"
+              class="field-toggle"
+              @click="showPassword = !showPassword"
+              :aria-label="showPassword ? 'Hide password' : 'Show password'"
+            >
+              <Eye v-if="showPassword" :size="18" />
+              <EyeOff v-else :size="18" />
+            </button>
           </div>
-
-          <div class="field">
-            <label for="password" class="field-label">Password</label>
-            <div class="field-input-wrapper">
-              <span class="field-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-              </span>
-              <input
-                id="password"
-                v-model="password"
-                :type="showPassword ? 'text' : 'password'"
-                name="password"
-                autocomplete="current-password"
-                required
-                class="field-input"
-                :disabled="loading"
-                placeholder="Enter your password"
-              />
-              <button
-                type="button"
-                class="field-toggle"
-                @click="showPassword = !showPassword"
-                :aria-label="showPassword ? 'Hide password' : 'Show password'"
-              >
-                <Eye v-if="showPassword" size="18" />
-                <EyeOff v-else size="18" />
-              </button>
-            </div>
-          </div>
-
-          <p v-if="error" class="login-error" role="alert">{{ error }}</p>
-
-          <button
-            type="submit"
-            class="btn-login"
-            :disabled="loading || !email || !password"
-          >
-            <span v-if="loading" class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
-            {{ loading ? 'Signing in…' : 'Log in' }}
-          </button>
-        </form>
-
-        <div class="login-note">
-          <p>Don't have an account? <router-link to="/register/student">Register</router-link></p>
         </div>
+
+        <p v-if="error" class="login-error" role="alert">{{ error }}</p>
+
+        <button
+          type="submit"
+          class="btn-login"
+          :disabled="loading || !email || !password"
+        >
+          <span v-if="loading" class="spinner btn-spinner" aria-hidden="true"></span>
+          {{ loading ? 'Signing in…' : 'Log in' }}
+        </button>
+      </form>
+
+      <div class="login-note">
+        <p>Don't have an account? <router-link to="/register">Register</router-link></p>
       </div>
     </div>
-  </template>
+  </div>
+</template>
 
 <script setup>
-import { ref } from 'vue'
-import { useRouter } from 'vue-router'
-import { Eye, EyeOff } from 'lucide-vue-next'
+import { ref, computed } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { Monitor, Mail, Lock, Eye, EyeOff } from 'lucide-vue-next'
 import { useAuth } from '../composables/useAuth.js'
 
+const route = useRoute()
 const router = useRouter()
 const { login, loading, error, user } = useAuth()
 
@@ -111,6 +125,8 @@ const email = ref('')
 const password = ref('')
 const showPassword = ref(false)
 const loginRole = ref('student')
+
+const accountCreated = computed(() => route.query.registered === '1')
 
 function rolePath(role, teacherApprovalStatus) {
   if (role === 'admin') return '/admin'
@@ -137,18 +153,16 @@ async function handleSubmit() {
 <style scoped>
 .login-page {
   min-height: 100vh;
-  min-height: 100dvh;
-  width: 100vw;
+  width: 100%;
   margin: 0;
-  padding: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
+  padding: 24px;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: #ffffff;
+  background: #f5f7fb;
   color: #172b4d;
-  --bg: #ffffff;
+  overflow-y: auto;
+  --bg: #f8fafc;
   --panel: #ffffff;
   --panel2: #f8fafc;
   --input-bg: #ffffff;
@@ -160,13 +174,12 @@ async function handleSubmit() {
   --text: #172b4d;
   --muted: #64748b;
   --success: #15803d;
-  --warning: #b45309;
   --danger: #dc2626;
   --success-text: #136c43;
-  --warning-text: #7a4f05;
   --danger-text: #9b1c1c;
-  --info-text: #1e3a8a;
   --shadow-modal: 0 1px 3px rgba(23, 43, 77, 0.08), 0 1px 2px rgba(23, 43, 77, 0.04);
+  --radius: .5rem;
+  --radius-lg: .75rem;
 }
 
 .login-card {
@@ -180,58 +193,94 @@ async function handleSubmit() {
   box-shadow: var(--shadow-modal);
 }
 
-.login-heading {
-  font-size: 1.5rem;
-  font-weight: 650;
+/* Brand */
+.login-brand {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  justify-content: center;
+  margin-bottom: 1rem;
+}
+
+.login-brand-icon {
+  width: 40px;
+  height: 40px;
+  background: var(--accent);
+  color: var(--on-accent);
+  border-radius: .75rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.login-brand-name {
+  font-size: 1.125rem;
+  font-weight: 700;
   color: var(--text);
-  margin: 0 0 .25rem;
+  letter-spacing: -.02em;
+  line-height: 1.2;
+}
+
+.login-heading {
+  font-size: 1.0625rem;
+  font-weight: 600;
+  color: var(--text);
+  margin: 0 0 1rem;
+  text-align: center;
   letter-spacing: -.015em;
 }
 
-.login-sub {
-  font-size: .875rem;
-  color: var(--muted);
-  margin: 0 0 1.5rem;
-}
-
-/* Role toggle */
-.role-toggle {
-  display: flex;
-  justify-content: center;
-  background: #f8fafc;
-  border: 1px solid #cbd5e1;
+/* Account created notice */
+.login-notice {
+  margin: 0 0 1rem;
+  padding: .625rem .875rem;
+  background: color-mix(in srgb, var(--success) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--success) 35%, transparent);
+  border-left-width: 4px;
   border-radius: var(--radius);
-  padding: .25rem;
-  margin: 0 auto 1rem;
-  max-width: 260px;
-  width: 100%;
-}
-
-.role-btn {
-  flex: 1;
-  padding: .55rem 1rem;
-  font-size: .875rem;
-  font-weight: 500;
-  color: #172b4d;
-  background: transparent;
-  border: none;
-  border-radius: .375rem;
-  cursor: pointer;
-  transition: all .15s;
+  font-size: .8125rem;
+  color: var(--success-text);
   text-align: center;
 }
 
-.role-btn:hover { background: #f1f5f9; }
+/* Role toggle: light track, white selected pill */
+.login-card .role-toggle {
+  display: flex;
+  background: #eef2f9;
+  border: none;
+  border-radius: 12px;
+  padding: 4px;
+  margin: 0 0 1.25rem;
+  max-width: none;
+  width: 100%;
+}
 
-.role-btn:focus-visible {
+.login-card .role-toggle .role-btn {
+  flex: 1;
+  min-height: 40px;
+  padding: .5rem 1rem;
+  font-size: .875rem;
+  font-weight: 600;
+  background: transparent !important;
+  color: #334155 !important;
+  border: none;
+  border-radius: 9px;
+  box-shadow: none;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+  text-align: center;
+}
+
+.login-card .role-toggle .role-btn:focus-visible {
   outline: 2px solid #1e3a8a;
   outline-offset: 2px;
 }
 
-.role-btn-active {
-  background: #1e3a8a;
-  color: #ffffff;
-  border-radius: .375rem;
+.login-card .role-toggle .role-btn.role-btn-active {
+  background: #ffffff !important;
+  color: #0f2a5c !important;
+  box-shadow: 0 1px 3px rgba(15, 42, 92, 0.2);
 }
 
 /* Form */
@@ -262,43 +311,50 @@ async function handleSubmit() {
 .field-icon {
   position: absolute;
   left: .75rem;
+  display: flex;
+  align-items: center;
   color: var(--muted);
   pointer-events: none;
-}
-
-.field-icon svg {
-  width: 18px;
-  height: 18px;
 }
 
 .field-input {
   width: 100%;
   padding-left: 2.5rem;
+  min-height: 44px;
 }
 
-.field-toggle {
+.field-input-with-toggle {
+  padding-right: 2.75rem;
+}
+
+/* Eye button: transparent icon inside the field */
+.login-card .field-toggle {
   position: absolute;
-  right: .625rem;
-  background: transparent;
-  border: none;
-  cursor: pointer;
+  right: 0;
+  width: 44px;
+  height: 44px;
   padding: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--muted);
+  background: transparent !important;
+  color: #475569 !important;
+  border: none;
+  box-shadow: none;
+  cursor: pointer;
 }
-.field-toggle:hover { color: var(--text); }
+.login-card .field-toggle:hover { color: #0f2a5c !important; }
 
 .login-error {
   font-size: .8125rem;
   color: var(--danger-text);
-  margin: 0 0 .5rem;
+  margin: 0;
   text-align: center;
 }
 
 .btn-login {
   width: 100%;
+  min-height: 44px;
   padding: .65rem 1rem;
   border-radius: var(--radius);
   border: none;
@@ -316,6 +372,14 @@ async function handleSubmit() {
 .btn-login:hover:not(:disabled) { background: var(--accent-h); }
 .btn-login:disabled { opacity: .5; cursor: not-allowed; }
 
+.btn-spinner {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
+  border-color: rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+}
+
 .login-note {
   margin-top: 1.25rem;
   padding-top: 1rem;
@@ -324,6 +388,7 @@ async function handleSubmit() {
   font-size: .8125rem;
   color: var(--muted);
 }
+.login-note p { margin: 0; }
 .login-note a {
   color: var(--accent);
   text-decoration: underline;
@@ -332,24 +397,20 @@ async function handleSubmit() {
 }
 .login-note a:hover { color: var(--accent-h); }
 
-/* Desktop */
-@media (min-width: 769px) {
-  .login-page {
-    padding: 0;
-  }
-}
-
-/* Mobile: allow vertical scrolling on short screens */
 @media (max-width: 768px) {
   .login-page {
-    padding: 0;
     align-items: stretch;
     justify-content: flex-start;
   }
   .login-card {
+    max-width: none;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
     padding: 1.5rem 1rem;
-    margin: 0 auto;
   }
-  .login-heading { font-size: 1.25rem; }
+  .login-card .role-toggle .role-btn {
+    min-height: 44px;
+  }
 }
 </style>

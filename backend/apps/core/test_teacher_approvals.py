@@ -29,19 +29,19 @@ class TeacherApprovalTests(TestCase):
 
         # Create admin and pending teachers
         self.admin = User.objects.create_superuser('admin_approval', password=STRONG)
-        self.teacher1 = User.objects.create_user('pending_t1', password=STRONG)
-        TeacherProfile.objects.create(user=self.teacher1, approval_status='pending')
+        self.teacher1_user = User.objects.create_user('pending_t1', password=STRONG)
+        self.teacher1 = TeacherProfile.objects.create(user=self.teacher1_user, approval_status='pending')
 
-        self.teacher2 = User.objects.create_user('pending_t2', password=STRONG)
-        TeacherProfile.objects.create(user=self.teacher2, approval_status='pending')
+        self.teacher2_user = User.objects.create_user('pending_t2', password=STRONG)
+        self.teacher2 = TeacherProfile.objects.create(user=self.teacher2_user, approval_status='pending')
 
         # An already-approved teacher (should not be listable as pending)
-        self.approved_teacher = User.objects.create_user('approved_t', password=STRONG)
-        TeacherProfile.objects.create(user=self.approved_teacher, approval_status='approved')
+        self.approved_teacher_user = User.objects.create_user('approved_t', password=STRONG)
+        self.approved_teacher = TeacherProfile.objects.create(user=self.approved_teacher_user, approval_status='approved')
 
         # An already-rejected teacher
-        self.rejected_teacher = User.objects.create_user('rejected_t', password=STRONG)
-        TeacherProfile.objects.create(user=self.rejected_teacher, approval_status='rejected')
+        self.rejected_teacher_user = User.objects.create_user('rejected_t', password=STRONG)
+        self.rejected_teacher = TeacherProfile.objects.create(user=self.rejected_teacher_user, approval_status='rejected')
 
         # A student
         self.student = User.objects.create_user('student_approval', password=STRONG)
@@ -61,7 +61,7 @@ class TeacherApprovalTests(TestCase):
 
     def _auth_teacher(self):
         client = APIClient()
-        client.force_authenticate(self.teacher1)
+        client.force_authenticate(self.teacher1_user)
         return client
 
     def _auth_student(self):
@@ -113,18 +113,18 @@ class TeacherApprovalTests(TestCase):
         self.assertEqual(data['teacher']['approval_status'], 'approved')
 
         # Verify profile updated
-        self.teacher1.refresh_from_db()
-        profile = TeacherProfile.objects.get(user=self.teacher1)
+        self.teacher1_user.refresh_from_db()
+        profile = TeacherProfile.objects.get(user=self.teacher1_user)
         self.assertEqual(profile.approval_status, 'approved')
 
         # Verify role_of now returns 'teacher'
         from apps.core.permissions import role_of
-        self.assertEqual(role_of(self.teacher1), 'teacher')
+        self.assertEqual(role_of(self.teacher1_user), 'teacher')
 
     def test_approved_teacher_receives_notification(self):
         client = self._auth_admin()
         client.post(f'/api/teacher-approvals/{self.teacher1.id}/approve/')
-        notifications = Notification.objects.filter(recipient=self.teacher1)
+        notifications = Notification.objects.filter(recipient=self.teacher1_user)
         self.assertEqual(notifications.count(), 1)
         self.assertEqual(notifications.first().verb, 'teacher_approved')
         self.assertEqual(notifications.first().actor, self.admin)
@@ -139,18 +139,18 @@ class TeacherApprovalTests(TestCase):
         self.assertEqual(data['teacher']['approval_status'], 'rejected')
 
         # Verify profile updated
-        self.teacher2.refresh_from_db()
-        profile = TeacherProfile.objects.get(user=self.teacher2)
+        self.teacher2_user.refresh_from_db()
+        profile = TeacherProfile.objects.get(user=self.teacher2_user)
         self.assertEqual(profile.approval_status, 'rejected')
 
         # Verify role_of does NOT return 'teacher'
         from apps.core.permissions import role_of
-        self.assertIsNone(role_of(self.teacher2))
+        self.assertIsNone(role_of(self.teacher2_user))
 
     def test_rejected_teacher_receives_notification(self):
         client = self._auth_admin()
         client.post(f'/api/teacher-approvals/{self.teacher2.id}/reject/')
-        notifications = Notification.objects.filter(recipient=self.teacher2)
+        notifications = Notification.objects.filter(recipient=self.teacher2_user)
         self.assertEqual(notifications.count(), 1)
         self.assertEqual(notifications.first().verb, 'teacher_rejected')
         self.assertEqual(notifications.first().actor, self.admin)
@@ -244,6 +244,6 @@ class TeacherApprovalTests(TestCase):
         }, format='json')
         # The serializer has all fields as read-only, so this should be ignored
         # or return an error. Either way, the profile should not change.
-        self.teacher1.refresh_from_db()
-        profile = TeacherProfile.objects.get(user=self.teacher1)
+        self.teacher1_user.refresh_from_db()
+        profile = TeacherProfile.objects.get(user=self.teacher1_user)
         self.assertEqual(profile.approval_status, 'pending')

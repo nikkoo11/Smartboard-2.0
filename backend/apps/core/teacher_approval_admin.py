@@ -52,7 +52,7 @@ class TeacherApprovalViewSet(mixins.ListModelMixin,
     """List and retrieve pending teachers for admin approval."""
     serializer_class = TeacherApprovalSerializer
     permission_classes = [IsAdminRole]
-    lookup_field = 'user__id'
+    lookup_field = 'pk'
     lookup_url_kwarg = 'id'
 
     def get_queryset(self):

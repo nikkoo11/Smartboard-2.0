@@ -1034,6 +1034,75 @@ class CaptureCommandTests(_DeviceTestBase):
         self.assertEqual(me_response.status_code, 403)
 
 
+@override_settings(DEVICE_TOKEN=DEVICE_TOKEN)
+class MultiCaptureLifecycleTests(_DeviceTestBase):
+    """Stage 2: multiple sequential captures in one armed session.
+
+    Verifies the device-status contract the ESP32 relies on: a command that
+    is 'processing' (claimed by a browser, image capture/upload in progress)
+    must still be reported as unresolved so the firmware does not return to
+    READY and treat the next button press as a failure.
+    """
+
+    def _arm(self):
+        self.client.post('/api/sessions/%d/arm/' % self.session.id)
+
+    def test_first_request_returns_201(self):
+        self._arm()
+        res = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res.status_code, 201)
+        self.assertIn('command_id', res.data)
+        self.assertEqual(res.data['status'], 'pending')
+
+    def test_second_request_while_processing_returns_200_existing(self):
+        self._arm()
+        res1 = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res1.data['command_id']
+        # Simulate a browser tab having claimed the command.
+        CaptureCommand.objects.filter(pk=command_id).update(status='processing')
+        res2 = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.data['command_id'], command_id)
+        self.assertEqual(res2.data['detail'], 'Unresolved command already exists.')
+
+    def test_device_status_reports_processing_command_as_unresolved(self):
+        self._arm()
+        res1 = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id = res1.data['command_id']
+        CaptureCommand.objects.filter(pk=command_id).update(status='processing')
+        status = self.client.get('/api/device/status/', **self.auth)
+        self.assertEqual(status.status_code, 200)
+        self.assertTrue(status.data['unresolved_command'])
+        self.assertEqual(status.data['unresolved_command_status'], 'processing')
+        # Age must be reported (not null) for a processing command.
+        self.assertIsNotNone(status.data['pending_command_age_seconds'])
+        self.assertGreaterEqual(status.data['pending_command_age_seconds'], 0)
+
+    def test_new_request_accepted_after_previous_completes(self):
+        self._arm()
+        res1 = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id1 = res1.data['command_id']
+        CaptureCommand.objects.filter(pk=command_id1).update(status='completed')
+        # No unresolved command now -> status reports none.
+        status = self.client.get('/api/device/status/', **self.auth)
+        self.assertFalse(status.data['unresolved_command'])
+        self.assertIsNone(status.data['pending_command_age_seconds'])
+        res2 = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res2.status_code, 201)
+        self.assertNotEqual(res1.data['command_id'], res2.data['command_id'])
+
+    def test_failed_command_does_not_block_future_captures(self):
+        self._arm()
+        res1 = self.client.post('/api/device/capture-request/', **self.auth)
+        command_id1 = res1.data['command_id']
+        CaptureCommand.objects.filter(pk=command_id1).update(status='failed')
+        status = self.client.get('/api/device/status/', **self.auth)
+        self.assertFalse(status.data['unresolved_command'])
+        res2 = self.client.post('/api/device/capture-request/', **self.auth)
+        self.assertEqual(res2.status_code, 201)
+        self.assertNotEqual(res1.data['command_id'], res2.data['command_id'])
+
+
 class PermissionTests(_DeviceTestBase):
     """Phase 1C: anonymous users cannot access teacher-facing APIs."""
 

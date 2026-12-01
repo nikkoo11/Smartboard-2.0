@@ -33,11 +33,11 @@ class StudentRegistrationTests(TestCase):
 
     def _register_payload(self, **overrides):
         payload = {
-            'full_name': 'Ana Cruz',
+            'first_name': 'Ana',
+            'last_name': 'Cruz',
             'email': 'ana.cruz@example.com',
             'password': STRONG,
             'confirm_password': STRONG,
-            'student_id': 'ST-2026-0001',
         }
         payload.update(overrides)
         return payload
@@ -66,17 +66,34 @@ class StudentRegistrationTests(TestCase):
         self.assertFalse(user.is_staff)
 
         profile = StudentProfile.objects.get(user=user)
-        self.assertEqual(profile.student_id, 'ST-2026-0001')
+        self.assertIsNone(profile.student_id)
         self.assertEqual(profile.program, '')
         self.assertEqual(profile.year_level, '')
         self.assertEqual(profile.section, '')
 
-    def test_full_name_saved(self):
-        response = self._register(full_name='Maria Santos')
+    def test_multi_word_first_name(self):
+        """'Mary Ann' as first_name should be preserved as-is."""
+        response = self._register(first_name='Mary Ann', last_name='Smith', email='mary.ann@example.com')
         self.assertEqual(response.status_code, 201)
-        profile = StudentProfile.objects.get(student_id='ST-2026-0001')
-        self.assertEqual(profile.user.first_name, 'Maria')
-        self.assertEqual(profile.user.last_name, 'Santos')
+        user = User.objects.get(email='mary.ann@example.com')
+        self.assertEqual(user.first_name, 'Mary Ann')
+        self.assertEqual(user.last_name, 'Smith')
+
+    def test_multi_word_last_name(self):
+        """'De la Cruz' as last_name should be preserved as-is."""
+        response = self._register(first_name='Maria', last_name='De la Cruz', email='maria.delacruz@example.com')
+        self.assertEqual(response.status_code, 201)
+        user = User.objects.get(email='maria.delacruz@example.com')
+        self.assertEqual(user.first_name, 'Maria')
+        self.assertEqual(user.last_name, 'De la Cruz')
+
+    def test_full_name_fallback(self):
+        """When only full_name is provided, it is split into first/last name."""
+        response = self._register(full_name='Maria Santos', first_name='', last_name='', email='maria.santos@example.com')
+        self.assertEqual(response.status_code, 201)
+        user = User.objects.get(email='maria.santos@example.com')
+        self.assertEqual(user.first_name, 'Maria')
+        self.assertEqual(user.last_name, 'Santos')
 
     def test_email_saved(self):
         response = self._register(email='unique.student@example.edu')
@@ -88,7 +105,7 @@ class StudentRegistrationTests(TestCase):
         self._register()
         user = User.objects.get(email='ana.cruz@example.com')
         self.assertTrue(hasattr(user, 'student_profile'))
-        self.assertEqual(user.student_profile.student_id, 'ST-2026-0001')
+        self.assertIsNone(user.student_profile.student_id)
 
     def test_student_role_returned(self):
         response = self._register()
@@ -107,18 +124,13 @@ class StudentRegistrationTests(TestCase):
     # ---- rejection cases -----------------------------------------------------
     def test_duplicate_email_rejected(self):
         self._register()
-        response = self._register(student_id='ST-2026-0002')
-        self.assertEqual(response.status_code, 400)
-
-    def test_duplicate_student_id_rejected(self):
-        self._register()
-        response = self._register(email='other.student@example.com')
+        response = self._register(email='ana.cruz@example.com')
         self.assertEqual(response.status_code, 400)
 
     def test_missing_required_fields_rejected(self):
         response = self.client.post(
             '/api/auth/register/student/',
-            {'full_name': 'Ana Cruz'},
+            {'email': 'ana.cruz@example.com'},
             format='json',
         )
         self.assertEqual(response.status_code, 400)
@@ -156,6 +168,6 @@ class StudentRegistrationTests(TestCase):
     def test_anonymous_registration_throttled(self):
         # Exhaust the anon throttle (5/min).
         for i in range(5):
-            self._register(email=f'user{i}@example.com', student_id=f'ST-{i:04d}')
-        response = self._register(email='throttled@example.com', student_id='ST-9999')
+            self._register(email=f'user{i}@example.com')
+        response = self._register(email='throttled@example.com')
         self.assertEqual(response.status_code, 429)

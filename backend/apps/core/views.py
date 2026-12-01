@@ -54,6 +54,8 @@ def _enforce_login_csrf(request):
     middleware = CsrfViewMiddleware(lambda req: None)
     return middleware.process_view(request, lambda req: None, (), {})
 
+from django.middleware.csrf import get_token
+
 # ---------------------------------------------------------------- device auth
 
 
@@ -707,13 +709,19 @@ def device_status(request):
             'armed': False,
             'session_status': 'idle',
         })
-    # Age of the oldest pending CaptureCommand for this session (null if none).
-    oldest_pending = CaptureCommand.objects.filter(
-        session=session, status='pending'
+    # Age of the oldest *unresolved* CaptureCommand for this session.
+    # Both 'pending' (queued, not yet claimed) and 'processing' (claimed by a
+    # browser tab, image capture/upload in progress) count as unresolved: the
+    # ESP32 must stay in the capture-pending state until the command reaches a
+    # terminal state ('completed'/'failed'). Considering only 'pending' made
+    # the firmware think the command was done while a capture was still being
+    # processed, so the next button press was wrongly reported as FAILED.
+    oldest_unresolved = CaptureCommand.objects.filter(
+        session=session, status__in=['pending', 'processing']
     ).order_by('created_at').first()
     pending_command_age_seconds = None
-    if oldest_pending:
-        pending_command_age_seconds = int((timezone.now() - oldest_pending.created_at).total_seconds())
+    if oldest_unresolved:
+        pending_command_age_seconds = int((timezone.now() - oldest_unresolved.created_at).total_seconds())
     return Response({
         'armed': True,
         'session_id': session.id,
@@ -722,6 +730,9 @@ def device_status(request):
         'expires_at': state.expires_at,
         'capture_count': session.captures.count(),
         'pending_command_age_seconds': pending_command_age_seconds,
+        # Explicit unresolved flag + status (additive, backward compatible).
+        'unresolved_command': oldest_unresolved is not None,
+        'unresolved_command_status': oldest_unresolved.status if oldest_unresolved else None,
     })
 
 
@@ -1298,7 +1309,9 @@ def auth_login(request):
 def auth_register_student(request):
     """Register a new student account.
 
-    Accepts full_name, email, password, confirm_password, and student_id.
+    Accepts first_name, last_name, email, password, confirm_password.
+    Optionally accepts full_name (if first_name/last_name are missing,
+    full_name is split into first/last name).
     Creates a Django User and a linked StudentProfile with empty academic
     fields until the student joins a section via an enrollment code.
 
@@ -1307,15 +1320,27 @@ def auth_register_student(request):
     """
     _enforce_csrf(request)
 
+    first_name = (request.data.get('first_name') or '').strip()
+    last_name = (request.data.get('last_name') or '').strip()
     full_name = (request.data.get('full_name') or '').strip()
     email = (request.data.get('email') or '').strip().lower()
     password = request.data.get('password') or ''
     confirm_password = request.data.get('confirm_password') or ''
-    student_id = (request.data.get('student_id') or '').strip()
 
     # Required fields.
-    if not full_name or not email or not password or not confirm_password or not student_id:
-        return Response({'detail': 'All fields are required.'},
+    if not email or not password or not confirm_password:
+        return Response({'detail': 'Email and password are required.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Build full_name from first_name/last_name, or split full_name if provided.
+    if first_name and last_name:
+        full_name = f'{first_name} {last_name}'
+    elif full_name:
+        name_parts = full_name.split(' ', 1)
+        first_name = name_parts[0]
+        last_name = name_parts[1] if len(name_parts) > 1 else ''
+    else:
+        return Response({'detail': 'First name and last name are required.'},
                         status=status.HTTP_400_BAD_REQUEST)
 
     # Password match.
@@ -1329,22 +1354,12 @@ def auth_register_student(request):
         return Response({'detail': 'An account with this email already exists.'},
                         status=status.HTTP_400_BAD_REQUEST)
 
-    # Student ID uniqueness.
-    if StudentProfile.objects.filter(student_id=student_id).exists():
-        return Response({'detail': 'This student ID is already registered.'},
-                        status=status.HTTP_400_BAD_REQUEST)
-
     # Password validation.
     try:
         validate_password(password)
     except DjangoValidationError as exc:
         return Response({'detail': list(exc.messages)},
                         status=status.HTTP_400_BAD_REQUEST)
-
-    # Split full name into first/last name.
-    name_parts = full_name.split(' ', 1)
-    first_name = name_parts[0]
-    last_name = name_parts[1] if len(name_parts) > 1 else ''
 
     # Atomic creation: no partial User or StudentProfile on failure.
     from django.db import transaction
@@ -1359,7 +1374,7 @@ def auth_register_student(request):
             )
             StudentProfile.objects.create(
                 user=user,
-                student_id=student_id,
+                student_id=None,
                 program='',
                 year_level='',
                 section='',
@@ -1383,7 +1398,9 @@ def auth_register_student(request):
 def auth_register_teacher(request):
     """Register a new teacher account with pending approval status.
 
-    Accepts full_name, email, password, and confirm_password.
+    Accepts first_name, last_name, email, password, and confirm_password.
+    Optionally accepts full_name (if first_name/last_name are missing,
+    full_name is split into first/last name).
     Creates a Django User and a linked TeacherProfile with
     approval_status='pending'. The teacher receives no permissions
     until an admin approves the account.
@@ -1393,14 +1410,27 @@ def auth_register_teacher(request):
     """
     _enforce_csrf(request)
 
+    first_name = (request.data.get('first_name') or '').strip()
+    last_name = (request.data.get('last_name') or '').strip()
     full_name = (request.data.get('full_name') or '').strip()
     email = (request.data.get('email') or '').strip().lower()
     password = request.data.get('password') or ''
     confirm_password = request.data.get('confirm_password') or ''
 
     # Required fields.
-    if not full_name or not email or not password or not confirm_password:
-        return Response({'detail': 'All fields are required.'},
+    if not email or not password or not confirm_password:
+        return Response({'detail': 'Email and password are required.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # Build full_name from first_name/last_name, or split full_name if provided.
+    if first_name and last_name:
+        full_name = f'{first_name} {last_name}'
+    elif full_name:
+        name_parts = full_name.split(' ', 1)
+        first_name = name_parts[0]
+        last_name = name_parts[1] if len(name_parts) > 1 else ''
+    else:
+        return Response({'detail': 'First name and last name are required.'},
                         status=status.HTTP_400_BAD_REQUEST)
 
     # Password match.
@@ -1420,11 +1450,6 @@ def auth_register_teacher(request):
     except DjangoValidationError as exc:
         return Response({'detail': list(exc.messages)},
                         status=status.HTTP_400_BAD_REQUEST)
-
-    # Split full name into first/last name.
-    name_parts = full_name.split(' ', 1)
-    first_name = name_parts[0]
-    last_name = name_parts[1] if len(name_parts) > 1 else ''
 
     # Atomic creation: no partial User or TeacherProfile on failure.
     from django.db import transaction
@@ -1565,15 +1590,11 @@ def auth_me(request):
 
 @ensure_csrf_cookie
 def csrf_token(request):
-    """Issue a CSRF cookie for anonymous browser clients.
+    return JsonResponse({
+        'detail': 'CSRF cookie set.',
+        'csrfToken': get_token(request),
+    })
 
-    DRF's ``@api_view`` wraps every view in ``csrf_exempt``, so Django's
-    middleware never sets the CSRF cookie on DRF routes. This plain Django
-    view (not a DRF view) uses ``@ensure_csrf_cookie`` so the cookie is
-    written to the response. The browser then sends it back on the login
-    POST, where ``_enforce_csrf`` validates it.
-    """
-    return JsonResponse({'detail': 'CSRF cookie set.'})
 
 
 # ---------------------------------------------------------------------------

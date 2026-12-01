@@ -78,7 +78,7 @@ onMounted(fetchData)
 </script>
 
 <template>
-  <div>
+  <div class="td-page">
     <!-- Page header -->
     <div class="page-header flex items-center justify-between">
       <div>
@@ -266,3 +266,46 @@ onMounted(fetchData)
     </div>
   </div>
 </template>
+
+<style scoped>
+.td-page {
+  min-height: 100vh;
+  padding: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  overflow-x: hidden;
+}
+
+.td-page .page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.td-page .grid {
+  display: grid;
+}
+
+.td-page .grid-cols-2 {
+  grid-template-columns: repeat(2, 1fr);
+  gap: 1rem;
+}
+
+.td-page .gap-4 {
+  gap: 1rem;
+}
+
+.td-page .mb-6 {
+  margin-bottom: 1.5rem;
+}
+
+@media (min-width: 768px) {
+  .td-page .md\\:grid-cols-4 {
+    grid-template-columns: repeat(4, 1fr);
+  }
+}
+</style>

@@ -4,6 +4,8 @@ export { API_BASE }
 const CSRF_COOKIE_NAME = 'csrftoken'
 const CSRF_HEADER_NAME = 'X-CSRFToken'
 
+let csrfTokenValue = null
+
 function getCookie(name) {
   const match = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`))
   return match ? decodeURIComponent(match[1]) : null
@@ -12,7 +14,6 @@ function getCookie(name) {
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 async function ensureCsrfCookie() {
-  if (getCookie(CSRF_COOKIE_NAME)) return
   const res = await fetch(`${API_BASE}/csrf-token/`, {
     method: 'GET',
     credentials: 'include',
@@ -20,9 +21,8 @@ async function ensureCsrfCookie() {
   if (!res.ok) {
     throw new Error(`CSRF acquisition failed: ${res.status}`)
   }
-  if (!getCookie(CSRF_COOKIE_NAME)) {
-    throw new Error('CSRF cookie unavailable')
-  }
+  const data = await res.json()
+  csrfTokenValue = data && data.csrfToken ? data.csrfToken : null
 }
 
 async function request(path, options = {}) {
@@ -40,7 +40,7 @@ async function request(path, options = {}) {
 
   if (UNSAFE_METHODS.has(method) && !options.skipCsrf) {
     await ensureCsrfCookie()
-    const token = getCookie(CSRF_COOKIE_NAME)
+    const token = csrfTokenValue || getCookie(CSRF_COOKIE_NAME)
     if (token) headers.set(CSRF_HEADER_NAME, token)
   }
 
@@ -56,7 +56,8 @@ async function request(path, options = {}) {
     let message = `API ${res.status}`
     try {
       const data = await res.clone().json()
-      if (data && (data.detail || data.message)) message = data.detail || data.message
+      const raw = data && (data.detail || data.message)
+      if (raw) message = Array.isArray(raw) ? raw.join(' ') : raw
     } catch (e) {
       try {
         const text = await res.clone().text()

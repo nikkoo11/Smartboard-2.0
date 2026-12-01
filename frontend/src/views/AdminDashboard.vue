@@ -1,313 +1,790 @@
 <script setup>
-import { ref, onMounted, computed } from 'vue'
-import { Users, User, FileText, Download, RefreshCw, Calendar, Image, Settings as SettingsIcon, Shield, Server } from 'lucide-vue-next'
+import { ref, onMounted } from 'vue'
+import {
+  Users, User, Calendar, FileText, Download, RefreshCw,
+  Shield, Server, ChevronRight, Check, X
+} from 'lucide-vue-next'
 import { api } from '../services/api.js'
 import { useAuth } from '../composables/useAuth.js'
 
 const { user } = useAuth()
 
 const loading = ref(true)
-const error = ref('')
-const sessions = ref([])
-const courses = ref([])
-const pdfs = ref([])
-const teachers = ref([])
 const refreshing = ref(false)
+const error = ref('')
+
+// Stats
+const pendingTeachersCount = ref(0)
+const totalTeachersCount = ref(0)
+
+// Pending teachers list for approvals card
+const pendingTeachers = ref([])
+const pendingLoading = ref(false)
+const pendingError = ref(null)
+const pendingSuccess = ref(null)
+
+// Sessions table data
+const sessions = ref([])
+const statusCounts = ref({ draft: 0, capturing: 0, processing: 0, finalized: 0 })
+const statusLabels = { draft: 'Draft', capturing: 'Capturing', processing: 'Processing', finalized: 'Finalized' }
+
+// System status
+const geminiStatus = ref('—')
+const deviceStatus = ref('—')
+const deviceLoading = ref(false)
 
 function formatDate(s) {
   if (!s) return '—'
   try { return new Date(s).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) } catch { return s }
 }
 
-const stats = computed(() => {
-  const totalSessions = sessions.value.length
-  const totalTeachers = teachers.value.length
-  const totalCourses = courses.value.length
-  const totalPdfs = pdfs.value.length
-  // Backend has no user list endpoint, so total users and student count
-  // cannot be retrieved. Marked as unavailable rather than guessed.
-  const totalUsers = null
-  const totalStudents = null
-  return { totalUsers, totalStudents, totalTeachers, totalSessions, totalCourses, totalPdfs }
-})
-
-const statusCounts = ref({ draft: 0, capturing: 0, processing: 0, finalized: 0 })
-const statusLabels = { draft: 'Draft', capturing: 'Capturing', processing: 'Processing', finalized: 'Finalized' }
-
-async function fetchData() {
-  loading.value = true
-  error.value = ''
+async function fetchStats() {
   try {
-    await Promise.all([
-      (async () => {
-        try { const d = await api.sessions(); sessions.value = Array.isArray(d) ? d : (d.results || []) } catch { sessions.value = [] }
-      })(),
-      (async () => {
-        try { const d = await api.courses(); courses.value = Array.isArray(d) ? d : (d.results || []) } catch { courses.value = [] }
-      })(),
-      (async () => {
-        try { const d = await api.pdfs(); pdfs.value = Array.isArray(d) ? d : (d.results || []) } catch { pdfs.value = [] }
-      })(),
-      (async () => {
-        try { const d = await api.teachers(); teachers.value = Array.isArray(d) ? d : (d.results || []) } catch { teachers.value = [] }
-      })(),
+    const [ptRes, ttRes, sRes] = await Promise.all([
+      api.teacherApprovals(),
+      api.teachers(),
+      api.sessions(),
     ])
+    const pt = Array.isArray(ptRes) ? ptRes : (ptRes.results || [])
+    const tt = Array.isArray(ttRes) ? ttRes : (ttRes.results || [])
+    const ss = Array.isArray(sRes) ? sRes : (sRes.results || [])
+    pendingTeachers.value = pt
+    pendingTeachersCount.value = pt.length
+    totalTeachersCount.value = tt.length
+    sessions.value = ss
     statusCounts.value = { draft: 0, capturing: 0, processing: 0, finalized: 0 }
     sessions.value.forEach(s => { if (statusCounts.value[s.status] !== undefined) statusCounts.value[s.status]++ })
   } catch {
-    error.value = 'Failed to load system data. Is the API running?'
+    pendingTeachers.value = []
+    pendingTeachersCount.value = 0
+    totalTeachersCount.value = 0
+    sessions.value = []
+    statusCounts.value = { draft: 0, capturing: 0, processing: 0, finalized: 0 }
+  }
+}
+
+async function fetchDeviceStatus() {
+  deviceLoading.value = true
+  try {
+    const data = await api.cameraStatus()
+    deviceStatus.value = data.connected ? 'connected' : 'disconnected'
+  } catch {
+    deviceStatus.value = '—'
   } finally {
-    loading.value = false
+    deviceLoading.value = false
+  }
+}
+
+const pendingApprovals = new Set()
+const pendingRejections = new Set()
+
+async function approveTeacher(id) {
+  if (pendingApprovals.has(id)) return
+  if (!window.confirm('Approve this teacher registration? The teacher will gain access to teacher features after approval.')) return
+  pendingApprovals.add(id)
+  try {
+    await api.approveTeacher(id)
+    pendingSuccess.value = 'Teacher approved successfully.'
+    pendingError.value = null
+    await fetchStats()
+  } catch (err) {
+    pendingError.value = err && err.message ? err.message : 'Failed to approve teacher.'
+  } finally {
+    pendingApprovals.delete(id)
+  }
+}
+
+async function rejectTeacher(id) {
+  if (pendingRejections.has(id)) return
+  if (!window.confirm('Reject this teacher registration? The teacher will not gain access to teacher features.')) return
+  pendingRejections.add(id)
+  try {
+    await api.rejectTeacher(id)
+    pendingSuccess.value = 'Teacher rejected successfully.'
+    pendingError.value = null
+    await fetchStats()
+  } catch (err) {
+    pendingError.value = err && err.message ? err.message : 'Failed to reject teacher.'
+  } finally {
+    pendingRejections.delete(id)
   }
 }
 
 async function refresh() {
   refreshing.value = true
-  try { await fetchData() } catch {}
-  finally { refreshing.value = false }
+  error.value = ''
+  try {
+    await Promise.all([fetchStats(), fetchDeviceStatus()])
+  } catch {
+    error.value = 'Failed to load dashboard data. Is the API running?'
+  } finally {
+    refreshing.value = false
+    loading.value = false
+  }
 }
 
-function viewPdf(p) {
-  window.open(`/api/pdfs/${p.id}/download/`, '_blank')
-}
-function downloadPdf(p) {
-  const a = document.createElement('a')
-  a.href = `/api/pdfs/${p.id}/download/?download=1`
-  a.download = ''
-  a.target = '_blank'
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-}
-
-onMounted(fetchData)
+onMounted(refresh)
 </script>
 
 <template>
-  <div>
-    <!-- Page header -->
-    <div class="page-header flex items-center justify-between">
-      <div>
-        <h1>Admin Dashboard</h1>
-        <p>System overview, user management, and academic administration.</p>
-      </div>
-      <div v-if="loading || refreshing" class="flex items-center gap-2 text-sm" style="color:var(--muted)">
-        <span class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
-        {{ refreshing ? 'Updating…' : 'Loading…' }}
-      </div>
-    </div>
-
-    <div v-if="error" class="alert alert-error">{{ error }}</div>
-
-    <!-- Welcome -->
-    <div v-if="user" class="card mb-6" style="padding:1.25rem 1.375rem; background:color-mix(in srgb,var(--accent) 8%,transparent); border-color:color-mix(in srgb,var(--accent) 30%,transparent);">
-      <div style="display:flex; align-items:flex-start; gap:1rem;">
-        <div style="width:40px;height:40px;border-radius:.5rem;background:var(--accent);color:var(--on-accent);display:flex;align-items:center;justify-content:center;flex-shrink:0;font-weight:700;font-size:1.125rem;">
-          {{ (user.display_name || user.username || 'U').charAt(0).toUpperCase() }}
+  <div class="ad-page">
+    <div class="ad-container">
+      <!-- Header -->
+      <div class="ad-header">
+        <div class="ad-header-left">
+          <h1 class="ad-title">Admin dashboard</h1>
+          <div class="ad-links">
+            <router-link to="/courses">Academic Management</router-link>
+            <span class="ad-sep">·</span>
+            <router-link to="/sessions">All Lesson Sessions</router-link>
+            <span class="ad-sep">·</span>
+            <router-link to="/settings">System Settings</router-link>
+          </div>
         </div>
-        <div style="min-width:0;">
-          <div style="font-size:.875rem; font-weight:600; color:var(--text);">{{ user.display_name || user.username }}</div>
-          <div style="font-size:.8125rem; color:var(--muted);">Administrator &bull; {{ user.role || 'admin' }}</div>
+        <div v-if="loading || refreshing" class="ad-loading">
+          <span class="spinner" style="width:14px;height:14px;border-width:2px;"></span>
+          {{ refreshing ? 'Updating…' : 'Loading…' }}
         </div>
       </div>
-    </div>
 
-    <!-- Overview stats -->
-    <div class="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
-      <div class="card stat-card" style="margin-bottom:0;">
-        <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:.5rem;">
+      <div v-if="error" class="ad-error">{{ error }}</div>
+
+      <!-- Stat cards -->
+      <div class="ad-stats">
+        <div class="ad-stat-card">
+          <div class="ad-stat-row">
+            <div class="ad-stat-label">Pending teachers</div>
+            <div class="ad-stat-value">{{ pendingTeachersCount }}</div>
+            <div class="ad-stat-icon"><Users /></div>
+          </div>
+        </div>
+        <div class="ad-stat-card">
+          <div class="ad-stat-row">
+            <div class="ad-stat-label">Total teachers</div>
+            <div class="ad-stat-value">{{ totalTeachersCount }}</div>
+            <div class="ad-stat-icon"><User /></div>
+          </div>
+        </div>
+        <div class="ad-stat-card">
+          <div class="ad-stat-row">
+            <div class="ad-stat-label">Total students</div>
+            <div class="ad-stat-value">—</div>
+            <div class="ad-stat-icon muted"><Users /></div>
+          </div>
+        </div>
+        <div class="ad-stat-card">
+          <div class="ad-stat-row">
+            <div class="ad-stat-label">Captures today</div>
+            <div class="ad-stat-value">—</div>
+            <div class="ad-stat-icon muted"><Calendar /></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Two cards side by side -->
+      <div class="ad-grid">
+        <!-- Pending teacher approvals (left, wider) -->
+        <div class="ad-card">
+          <div class="ad-card-header">
+            <div>
+              <h2 class="ad-card-title">Pending teacher approvals</h2>
+              <p class="ad-card-sub">Review and approve or reject teacher registrations.</p>
+            </div>
+            <router-link to="/admin/teacher-approvals" class="ad-view-all">
+              View all <span class="ad-arrow">›</span>
+            </router-link>
+          </div>
+
+          <div v-if="pendingLoading" class="ad-empty">
+            <span class="spinner" style="width:16px;height:16px;border-width:2px;"></span>
+            <span class="ad-empty-text">Loading pending teachers…</span>
+          </div>
+
+          <div v-else-if="pendingTeachers.length === 0" class="ad-empty">
+            <Users class="ad-empty-icon" />
+            <p class="ad-empty-text">No pending teachers.</p>
+          </div>
+
+          <div v-else class="ad-teacher-list">
+            <div v-for="t in pendingTeachers" :key="t.id" class="ad-teacher-row">
+              <div class="ad-teacher-info">
+                <p class="ad-teacher-name">{{ t.full_name || t.username }}</p>
+                <p class="ad-teacher-email">{{ t.email }}</p>
+                <p class="ad-teacher-meta">Registered {{ formatDate(t.created_at) }} • ID: {{ t.id }}</p>
+              </div>
+              <div class="ad-teacher-actions">
+                <button
+                  class="ad-btn ad-btn-approve"
+                  :disabled="pendingApprovals.has(t.id)"
+                  @click="approveTeacher(t.id)"
+                >
+                  {{ pendingApprovals.has(t.id) ? 'Approving…' : 'Approve' }}
+                </button>
+                <button
+                  class="ad-btn ad-btn-reject"
+                  :disabled="pendingRejections.has(t.id)"
+                  @click="rejectTeacher(t.id)"
+                >
+                  {{ pendingRejections.has(t.id) ? 'Rejecting…' : 'Reject' }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="pendingError" class="ad-error-inline">{{ pendingError }}</div>
+          <div v-if="pendingSuccess" class="ad-success-inline">{{ pendingSuccess }}</div>
+        </div>
+
+        <!-- System status (right) -->
+        <div class="ad-card">
+          <h2 class="ad-card-title">System status</h2>
+          <div class="ad-status-list">
+            <div class="ad-status-row">
+              <div class="ad-status-info">
+                <div class="ad-status-icon muted"><Shield /></div>
+                <div>
+                  <p class="ad-status-label">Gemini key</p>
+                  <p class="ad-status-desc">AI assistant provider</p>
+                </div>
+              </div>
+              <span class="ad-status-value ad-status-unknown">—</span>
+            </div>
+            <div class="ad-status-row">
+              <div class="ad-status-info">
+                <div class="ad-status-icon muted"><Server /></div>
+                <div>
+                  <p class="ad-status-label">Device status</p>
+                  <p class="ad-status-desc">ESP32-CAM / camera</p>
+                </div>
+              </div>
+              <span
+                class="ad-status-value"
+                :class="deviceStatus === 'connected' ? 'ad-status-connected' : deviceStatus === 'disconnected' ? 'ad-status-disconnected' : 'ad-status-unknown'"
+              >
+                {{ deviceLoading ? '…' : deviceStatus }}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- All Sessions table -->
+      <div class="ad-card">
+        <div class="ad-card-header">
           <div>
-            <div style="font-size:.75rem; font-weight:600; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin-bottom:.35rem;">Total Users</div>
-            <div style="font-size:2rem; font-weight:700; line-height:1; color:var(--text);">{{ stats.totalUsers ?? '—' }}</div>
-          </div>
-          <Users style="width:18px; height:18px; color:var(--accent);" />
-        </div>
-      </div>
-      <div class="card stat-card" style="margin-bottom:0;">
-        <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:.5rem;">
-          <div>
-            <div style="font-size:.75rem; font-weight:600; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin-bottom:.35rem;">Total Teachers</div>
-            <div style="font-size:2rem; font-weight:700; line-height:1; color:var(--text);">{{ stats.totalTeachers }}</div>
-          </div>
-          <User style="width:18px; height:18px; color:var(--accent);" />
-        </div>
-      </div>
-      <div class="card stat-card" style="margin-bottom:0;">
-        <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:.5rem;">
-          <div>
-            <div style="font-size:.75rem; font-weight:600; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin-bottom:.35rem;">Total Students</div>
-            <div style="font-size:2rem; font-weight:700; line-height:1; color:var(--text);">{{ stats.totalStudents ?? '—' }}</div>
-          </div>
-          <div style="width:36px; height:36px; border-radius:.5rem; background:color-mix(in srgb,var(--muted) 15%,transparent); display:flex; align-items:center; justify-content:center; flex-shrink:0;">
-            <Users style="width:18px; height:18px; color:var(--muted);" />
+            <h2 class="ad-card-title">All Lesson Sessions</h2>
+            <p class="ad-card-sub">Every session in the system</p>
           </div>
         </div>
-      </div>
-      <div class="card stat-card" style="margin-bottom:0;">
-        <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:.5rem;">
-          <div>
-            <div style="font-size:.75rem; font-weight:600; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin-bottom:.35rem;">Total Lessons</div>
-            <div style="font-size:2rem; font-weight:700; line-height:1; color:var(--text);">{{ stats.totalSessions }}</div>
-          </div>
-          <Calendar style="width:18px; height:18px; color:var(--accent);" />
-        </div>
-      </div>
-      <div class="card stat-card" style="margin-bottom:0;">
-        <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:.5rem;">
-          <div>
-            <div style="font-size:.75rem; font-weight:600; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin-bottom:.35rem;">Published PDFs</div>
-            <div style="font-size:2rem; font-weight:700; line-height:1; color:var(--text);">{{ stats.totalPdfs }}</div>
-          </div>
-          <div style="width:36px; height:36px; border-radius:.5rem; background:color-mix(in srgb,var(--success) 15%,transparent); display:flex; align-items:center; justify-content:center; flex-shrink:0;">
-            <FileText style="width:18px; height:18px; color:var(--success);" />
-          </div>
-        </div>
-      </div>
-    </div>
 
-    <!-- Session status -->
-    <div class="card mb-6" style="padding:1rem 1.25rem;">
-      <div class="section-title mb-3">All Lesson Sessions — Status</div>
-      <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <div style="text-align:center;">
-          <div style="font-size:1.375rem; font-weight:700; color:var(--muted);">{{ statusCounts.draft }}</div>
-          <div class="badge badge-draft" style="margin-top:.25rem;">Draft</div>
+        <div v-if="sessions.length === 0" class="ad-empty">
+          <FileText class="ad-empty-icon" />
+          <p class="ad-empty-text">No sessions found.</p>
         </div>
-        <div style="text-align:center;">
-          <div style="font-size:1.375rem; font-weight:700; color:var(--warning);">{{ statusCounts.capturing }}</div>
-          <div class="badge badge-capturing" style="margin-top:.25rem;">Capturing</div>
-        </div>
-        <div style="text-align:center;">
-          <div style="font-size:1.375rem; font-weight:700; color:var(--accent);">{{ statusCounts.processing }}</div>
-          <div class="badge badge-processing" style="margin-top:.25rem;">Processing</div>
-        </div>
-        <div style="text-align:center;">
-          <div style="font-size:1.375rem; font-weight:700; color:var(--success);">{{ statusCounts.finalized }}</div>
-          <div class="badge badge-finalized" style="margin-top:.25rem;">Finalized</div>
-        </div>
-      </div>
-    </div>
 
-    <!-- Admin feature cards -->
-    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 mb-6">
-      <!-- User Management -->
-      <div class="card" style="margin-bottom:0; padding:1.25rem 1.375rem;">
-        <div style="display:flex; align-items:center; gap:.75rem; margin-bottom:1rem;">
-          <Users style="width:20px;height:20px;color:var(--accent);" />
-          <h3 style="font-size:1rem; font-weight:600; color:var(--text); margin:0;">User Management</h3>
-        </div>
-        <p style="font-size:.875rem; color:var(--muted); margin-bottom:1rem;">View and manage system users and teachers.</p>
-        <div class="alert alert-info" style="margin-bottom:0; font-size:.8125rem;">
-          Backend user management endpoint not yet implemented. This section is a frontend placeholder.
-        </div>
-      </div>
-
-      <!-- Registration Code Management -->
-      <div class="card" style="margin-bottom:0; padding:1.25rem 1.375rem;">
-        <div style="display:flex; align-items:center; gap:.75rem; margin-bottom:1rem;">
-          <Shield style="width:20px;height:20px;color:var(--warning);" />
-          <h3 style="font-size:1rem; font-weight:600; color:var(--text); margin:0;">Registration Codes</h3>
-        </div>
-        <p style="font-size:.875rem; color:var(--muted); margin-bottom:1rem;">Issue and manage student registration codes.</p>
-        <div class="alert alert-info" style="margin-bottom:0; font-size:.8125rem;">
-          Backend registration code API not yet implemented. This section is a frontend placeholder.
-        </div>
-      </div>
-
-      <!-- Academic Management -->
-      <div class="card" style="margin-bottom:0; padding:1.25rem 1.375rem;">
-        <div style="display:flex; align-items:center; gap:.75rem; margin-bottom:1rem;">
-          <BookOpen style="width:20px;height:20px;color:var(--accent);" />
-          <h3 style="font-size:1rem; font-weight:600; color:var(--text); margin:0;">Academic Management</h3>
-        </div>
-        <p style="font-size:.875rem; color:var(--muted); margin-bottom:1rem;">Manage courses, sections, and academic terms.</p>
-        <router-link to="/courses" class="btn btn-secondary btn-sm">Manage Courses</router-link>
-      </div>
-
-      <!-- All Lesson Sessions -->
-      <div class="card" style="margin-bottom:0; padding:1.25rem 1.375rem;">
-        <div style="display:flex; align-items:center; gap:.75rem; margin-bottom:1rem;">
-          <Calendar style="width:20px;height:20px;color:var(--accent);" />
-          <h3 style="font-size:1rem; font-weight:600; color:var(--text); margin:0;">All Lesson Sessions</h3>
-        </div>
-        <p style="font-size:.875rem; color:var(--muted); margin-bottom:1rem;">View every session across all teachers.</p>
-        <router-link to="/sessions" class="btn btn-secondary btn-sm">View Sessions</router-link>
-      </div>
-
-      <!-- Device Management -->
-      <div class="card" style="margin-bottom:0; padding:1.25rem 1.375rem;">
-        <div style="display:flex; align-items:center; gap:.75rem; margin-bottom:1rem;">
-          <Server style="width:20px;height:20px;color:var(--muted);" />
-          <h3 style="font-size:1rem; font-weight:600; color:var(--text); margin:0;">Device Management</h3>
-        </div>
-        <p style="font-size:.875rem; color:var(--muted); margin-bottom:1rem;">Monitor ESP32-CAM devices and LCD dashboards.</p>
-        <div class="alert alert-info" style="margin-bottom:0; font-size:.8125rem;">
-          Backend device management API not yet implemented. Device status is available via the capture workflow.
-        </div>
-      </div>
-
-      <!-- System Settings -->
-      <div class="card" style="margin-bottom:0; padding:1.25rem 1.375rem;">
-        <div style="display:flex; align-items:center; gap:.75rem; margin-bottom:1rem;">
-          <SettingsIcon style="width:20px;height:20px;color:var(--muted);" />
-          <h3 style="font-size:1rem; font-weight:600; color:var(--text); margin:0;">System Settings</h3>
-        </div>
-        <p style="font-size:.875rem; color:var(--muted); margin-bottom:1rem;">Configure system-wide preferences.</p>
-        <router-link to="/settings" class="btn btn-secondary btn-sm">Open Settings</router-link>
-      </div>
-    </div>
-
-    <!-- All Sessions table -->
-    <div class="card mb-6" style="padding:0; overflow:hidden;">
-      <div style="display:flex; align-items:center; justify-content:space-between; padding:1rem 1.25rem; border-bottom:1px solid var(--border);">
-        <h2 style="font-size:.9375rem; font-weight:600; color:var(--text); margin:0;">All Lesson Sessions</h2>
-        <p style="font-size:.8125rem; color:var(--muted); margin:0;">Every session in the system</p>
-      </div>
-
-      <div v-if="sessions.length === 0" class="empty-state" style="padding:2rem 1rem;">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
-        <span>No sessions found.</span>
-      </div>
-
-      <div v-else style="display:flex; flex-direction:column; gap:0;">
-        <div v-for="s in sessions" :key="s.id" style="display:flex; align-items:center; justify-content:space-between; gap:.75rem; padding:.875rem 1.25rem; border-bottom:1px solid var(--border);">
-          <div style="min-width:0; flex:1; cursor:pointer;" @click="() => {}">
-            <div style="font-size:.9375rem; font-weight:500; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{ s.title }}</div>
-            <div style="font-size:.8125rem; color:var(--muted); margin-top:.125rem;">{{ s.course_code }} – {{ s.course_name }} &bull; {{ formatDate(s.date) }} &bull; Owner: {{ s.owner_id || '—' }}</div>
-          </div>
-          <div style="flex-shrink:0; display:flex; align-items:center; gap:.5rem;">
-            <span :class="'badge badge-' + s.status" style="font-size:.75rem;">{{ statusLabels[s.status] || s.status }}</span>
-            <span v-if="s.pdf_count > 0" style="font-size:.75rem; color:var(--muted);">{{ s.pdf_count }} PDF{{ s.pdf_count > 1 ? 's' : '' }}</span>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Admin profile -->
-    <div v-if="user" class="card" style="padding:0; overflow:hidden;">
-      <div style="padding:1rem 1.25rem; border-bottom:1px solid var(--border);">
-        <h2 style="font-size:.9375rem; font-weight:600; color:var(--text); margin:0;">Admin Profile</h2>
-      </div>
-      <div style="padding:1rem 1.25rem;">
-        <div style="display:flex; flex-direction:column; gap:.5rem;">
-          <div style="display:flex; align-items:center; gap:.75rem;">
-            <span style="font-size:.8125rem; color:var(--muted); font-weight:600; min-width:100px;">Name</span>
-            <span style="color:var(--text);">{{ user.display_name || user.username }}</span>
-          </div>
-          <div style="display:flex; align-items:center; gap:.75rem;">
-            <span style="font-size:.8125rem; color:var(--muted); font-weight:600; min-width:100px;">Username</span>
-            <span style="color:var(--text);">{{ user.username }}</span>
-          </div>
-          <div style="display:flex; align-items:center; gap:.75rem;">
-            <span style="font-size:.8125rem; color:var(--muted); font-weight:600; min-width:100px;">Role</span>
-            <span style="color:var(--text); font-size:.8125rem;">{{ user.role || 'admin' }}</span>
-          </div>
-          <div style="display:flex; align-items:center; gap:.75rem;">
-            <span style="font-size:.8125rem; color:var(--muted); font-weight:600; min-width:100px;">ID</span>
-            <span style="color:var(--text); font-size:.8125rem; font-family:monospace;">{{ user.id }}</span>
+        <div v-else class="ad-session-list">
+          <div v-for="s in sessions" :key="s.id" class="ad-session-row">
+            <div class="ad-session-info" @click="() => {}">
+              <p class="ad-session-title">{{ s.title }}</p>
+              <p class="ad-session-meta">{{ s.course_code }} – {{ s.course_name }} &bull; {{ formatDate(s.date) }} &bull; Owner: {{ s.owner_id || '—' }}</p>
+            </div>
+            <div class="ad-session-status">
+              <span class="ad-badge" :class="s.status === 'draft' ? 'ad-badge-draft' : s.status === 'capturing' ? 'ad-badge-capturing' : s.status === 'processing' ? 'ad-badge-processing' : 'ad-badge-finalized'">
+                {{ statusLabels[s.status] || s.status }}
+              </span>
+              <span v-if="s.pdf_count > 0" class="ad-pdf-count">{{ s.pdf_count }} PDF{{ s.pdf_count > 1 ? 's' : '' }}</span>
+            </div>
           </div>
         </div>
       </div>
     </div>
   </div>
 </template>
+
+<style scoped>
+.ad-page {
+  background: #f5f7fb;
+  color: #0f172a;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 100vh;
+  box-sizing: border-box;
+  overflow-x: hidden;
+}
+
+.ad-container {
+  max-width: 100%;
+}
+
+.ad-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ad-header-left {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ad-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  color: #0f2a5c;
+}
+
+.ad-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: center;
+}
+
+.ad-links a,
+.ad-links router-link {
+  color: #0f2a5c;
+  text-decoration: none;
+  font-size: 14px;
+}
+
+.ad-links a:hover,
+.ad-links router-link:hover {
+  text-decoration: underline;
+}
+
+.ad-sep {
+  color: #9ca3af;
+}
+
+.ad-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: #6b7280;
+}
+
+.ad-error {
+  margin-top: 4px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 14px;
+}
+
+/* Stat cards */
+.ad-stats {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px;
+}
+
+.ad-stat-card {
+  background: #ffffff;
+  border: 1px solid #dde3ee;
+  border-radius: 12px;
+  padding: 16px;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+}
+
+.ad-stat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ad-stat-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #475569;
+  margin-bottom: 4px;
+}
+
+.ad-stat-value {
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1;
+  color: #0f2a5c;
+}
+
+.ad-stat-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  background: #eef2ff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ad-stat-icon muted,
+.ad-stat-icon.muted {
+  background: #f3f4f6;
+}
+
+.ad-stat-icon muted Users,
+.ad-stat-icon.muted Users,
+.ad-stat-icon muted User,
+.ad-stat-icon.muted User,
+.ad-stat-icon muted Calendar,
+.ad-stat-icon.muted Calendar {
+  color: #9ca3af;
+}
+
+/* Two-card grid */
+.ad-grid {
+  display: grid;
+  grid-template-columns: 2fr 1fr;
+  gap: 14px;
+}
+
+/* Cards */
+.ad-card {
+  background: #ffffff;
+  border: 1px solid #dde3ee;
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+}
+
+.ad-card-header {
+  padding: 16px;
+  border-bottom: 1px solid #dde3ee;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ad-card-header > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ad-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #0f2a5c;
+}
+
+.ad-card-sub {
+  margin: 0;
+  font-size: 13px;
+  color: #475569;
+}
+
+.ad-view-all {
+  font-size: 13px;
+  color: #0f2a5c;
+  text-decoration: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ad-view-all:hover {
+  text-decoration: underline;
+}
+
+.ad-arrow {
+  font-size: 12px;
+  line-height: 1;
+}
+
+/* Empty states */
+.ad-empty {
+  padding: 32px 24px;
+  text-align: center;
+  color: #6b7280;
+}
+
+.ad-empty-icon {
+  width: 32px;
+  height: 32px;
+  opacity: 0.4;
+  margin: 0 auto 8px;
+  display: block;
+}
+
+.ad-empty-text {
+  margin: 0;
+  font-size: 14px;
+}
+
+/* Pending teacher rows */
+.ad-teacher-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.ad-teacher-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px;
+  border-bottom: 1px solid #dde3ee;
+  cursor: default;
+}
+
+.ad-teacher-row:last-child {
+  border-bottom: none;
+}
+
+.ad-teacher-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.ad-teacher-name {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: #0f172a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ad-teacher-email {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.ad-teacher-meta {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.ad-teacher-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Buttons */
+.ad-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  border: none;
+  transition: background 0.15s, opacity 0.15s;
+}
+
+.ad-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ad-btn-approve {
+  background: #0f2a5c !important;
+  color: #ffffff !important;
+}
+
+.ad-btn-approve:hover:not(:disabled) {
+  background: #1e3a8a !important;
+}
+
+.ad-btn-reject {
+  background: #ffffff !important;
+  color: #991b1b !important;
+  border: 1px solid #fecaca !important;
+}
+
+.ad-btn-reject:hover:not(:disabled) {
+  background: #fef2f2 !important;
+}
+
+/* Inline messages */
+.ad-error-inline {
+  padding: 8px 16px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 13px;
+  margin-top: 12px;
+}
+
+.ad-success-inline {
+  padding: 8px 16px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  color: #166534;
+  font-size: 13px;
+  margin-top: 12px;
+}
+
+/* System status */
+.ad-status-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ad-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.ad-status-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+}
+
+.ad-status-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: #f3f4f6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ad-status-icon muted,
+.ad-status-icon.muted {
+  color: #6b7280;
+}
+
+.ad-status-info > div {
+  display: flex;
+  flex-direction: column;
+}
+
+.ad-status-label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: #0f172a;
+}
+
+.ad-status-desc {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: #6b7280;
+}
+
+.ad-status-value {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 999px;
+}
+
+.ad-status-connected {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.ad-status-disconnected {
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.ad-status-unknown {
+  background: #f3f4f6;
+  color: #6b7280;
+}
+
+/* Sessions table */
+.ad-session-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.ad-session-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px;
+  border-bottom: 1px solid #dde3ee;
+}
+
+.ad-session-row:last-child {
+  border-bottom: none;
+}
+
+.ad-session-info {
+  min-width: 0;
+  flex: 1;
+  cursor: default;
+}
+
+.ad-session-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: #0f172a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ad-session-meta {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.ad-session-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ad-badge {
+  padding: 4px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.ad-badge-draft { background: #f3f4f6; color: #6b7280; }
+.ad-badge-capturing { background: #fef3c7; color: #92400e; }
+.ad-badge-processing { background: #dbeafe; color: #1e40af; }
+.ad-badge-finalized { background: #dcfce7; color: #166534; }
+
+.ad-pdf-count {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+/* Responsive */
+@media (max-width: 899px) {
+  .ad-stats {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .ad-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

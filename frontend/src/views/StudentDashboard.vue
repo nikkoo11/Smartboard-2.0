@@ -121,7 +121,7 @@ onMounted(fetchData)
 </script>
 
 <template>
-  <div>
+  <div class="sd-page">
     <!-- Page header -->
     <div class="page-header flex items-center justify-between">
       <div>

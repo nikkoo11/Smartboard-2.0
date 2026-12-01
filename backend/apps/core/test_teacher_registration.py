@@ -28,7 +28,8 @@ class TeacherRegistrationTests(TestCase):
 
     def _register_payload(self, **overrides):
         payload = {
-            'full_name': 'Bob Teacher',
+            'first_name': 'Bob',
+            'last_name': 'Teacher',
             'email': 'bob.teacher@example.com',
             'password': STRONG,
             'confirm_password': STRONG,
@@ -62,6 +63,30 @@ class TeacherRegistrationTests(TestCase):
         profile = TeacherProfile.objects.get(user=user)
         self.assertEqual(profile.approval_status, 'pending')
 
+    def test_multi_word_first_name(self):
+        """'Mary Ann' as first_name should be preserved as-is."""
+        response = self._register(first_name='Mary Ann', last_name='Smith', email='mary.ann@example.com')
+        self.assertEqual(response.status_code, 201)
+        user = User.objects.get(email='mary.ann@example.com')
+        self.assertEqual(user.first_name, 'Mary Ann')
+        self.assertEqual(user.last_name, 'Smith')
+
+    def test_multi_word_last_name(self):
+        """'De la Cruz' as last_name should be preserved as-is."""
+        response = self._register(first_name='Maria', last_name='De la Cruz', email='maria.delacruz@example.com')
+        self.assertEqual(response.status_code, 201)
+        user = User.objects.get(email='maria.delacruz@example.com')
+        self.assertEqual(user.first_name, 'Maria')
+        self.assertEqual(user.last_name, 'De la Cruz')
+
+    def test_full_name_fallback(self):
+        """When only full_name is provided, it is split into first/last name."""
+        response = self._register(full_name='Bob Teacher', first_name='', last_name='', email='bob.teacher@example.com')
+        self.assertEqual(response.status_code, 201)
+        user = User.objects.get(email='bob.teacher@example.com')
+        self.assertEqual(user.first_name, 'Bob')
+        self.assertEqual(user.last_name, 'Teacher')
+
     def test_pending_approval_status(self):
         self._register()
         user = User.objects.get(email='bob.teacher@example.com')
@@ -83,7 +108,7 @@ class TeacherRegistrationTests(TestCase):
     def test_missing_required_fields_rejected(self):
         response = self.client.post(
             '/api/auth/register/teacher/',
-            {'full_name': 'Bob Teacher'},
+            {'email': 'bob.teacher@example.com'},
             format='json',
         )
         self.assertEqual(response.status_code, 400)
