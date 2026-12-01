@@ -1,7 +1,7 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import { Search, FileText, Download, Trash2 } from 'lucide-vue-next'
-import { api, request } from '../services/api.js'
+import { API_BASE, api, request } from '../services/api.js'
 import { useAuth } from '../composables/useAuth.js'
 
 const { isStudent } = useAuth()
@@ -85,12 +85,19 @@ async function deletePdf(p) {
   } catch { error.value = 'Failed to delete PDF' }
 }
 
+function pdfDownloadUrl(p, download = false) {
+  const apiBase = API_BASE.replace(/\/+$/, '')
+  const url = new URL(`${apiBase}/pdfs/${p.id}/download/`)
+  if (download) url.searchParams.set('download', '1')
+  return url.toString()
+}
+
 function viewPdf(p) {
-  window.open(`/api/pdfs/${p.id}/download/`, '_blank')
+  window.open(pdfDownloadUrl(p), '_blank', 'noopener')
 }
 function downloadPdf(p) {
   const a = document.createElement('a')
-  a.href = `/api/pdfs/${p.id}/download/?download=1`
+  a.href = pdfDownloadUrl(p, true)
   a.download = ''
   a.target = '_blank'
   document.body.appendChild(a)

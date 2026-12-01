@@ -207,7 +207,7 @@ onMounted(async () => {
           <ul style="margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:.4rem;">
             <li v-for="p in recentPdfs" :key="p.id" style="display:flex; align-items:center; justify-content:space-between; gap:.5rem;">
               <span style="font-size:.875rem; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{ p.session_title }}</span>
-              <a :href="p.file" target="_blank" style="font-size:.8125rem; color:var(--accent); flex-shrink:0;">View →</a>
+              <a :href="p.download_url" target="_blank" rel="noopener" style="font-size:.8125rem; color:var(--accent); flex-shrink:0;">View →</a>
             </li>
           </ul>
         </div>

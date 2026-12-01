@@ -73,8 +73,8 @@ function formatDate(s) {
   try { return new Date(s).toLocaleDateString(undefined, { year:'numeric', month:'short', day:'numeric' }) } catch { return s }
 }
 
-function pdfFilename(url) {
-  try { return decodeURIComponent(url.split('/').pop().split('?')[0]) } catch { return 'PDF' }
+function pdfFilename(pdf) {
+  return pdf.session_title ? `${pdf.session_title}.pdf` : 'Session PDF'
 }
 
 onMounted(fetchData)
@@ -230,10 +230,10 @@ onMounted(fetchData)
       </div>
       <ul v-else style="margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:.5rem;">
         <li v-for="p in pdfs" :key="p.id" class="card" style="margin-bottom:0; display:flex; align-items:center; justify-content:space-between; gap:1rem;">
-          <span style="font-size:.875rem; font-weight:500; color:var(--text);">{{ pdfFilename(p.file) }}</span>
+          <span style="font-size:.875rem; font-weight:500; color:var(--text);">{{ pdfFilename(p) }}</span>
           <div style="display:flex; align-items:center; gap:.5rem; flex-shrink:0;">
             <span style="font-size:.75rem; color:var(--muted);">{{ formatDate(p.created_at) }}</span>
-            <a :href="p.file" target="_blank" class="btn btn-secondary btn-sm">View →</a>
+            <a :href="p.download_url" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">View →</a>
           </div>
         </li>
       </ul>
