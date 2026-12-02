@@ -7,7 +7,7 @@ import os
 import tempfile
 import traceback
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import httpx
 from django.conf import settings
@@ -19,7 +19,14 @@ from google.genai.errors import APIError
 from rest_framework.test import APIClient
 
 from apps.core import ocr_service
-from apps.core.models import Capture, Course, LessonSession, TeacherProfile
+from apps.core.models import (
+    Capture,
+    Course,
+    LessonSession,
+    ProcessingTask,
+    StudentProfile,
+    TeacherProfile,
+)
 
 
 def _response(text='Recognized text'):
@@ -479,15 +486,17 @@ class GeminiOCRViewTests(TestCase):
             user=self.teacher,
             approval_status='approved',
         )
-        course = Course.objects.create(code='GEMINI101', name='OCR Test Course')
-        session = LessonSession.objects.create(
-            course=course,
+        self.course = Course.objects.create(
+            code='GEMINI101', name='OCR Test Course'
+        )
+        self.session = LessonSession.objects.create(
+            course=self.course,
             title='OCR Review',
             date=timezone.now().date(),
             owner=self.teacher,
         )
         self.capture = Capture.objects.create(
-            session=session,
+            session=self.session,
             image=SimpleUploadedFile(
                 'board.jpg', b'mocked image bytes', content_type='image/jpeg'
             ),
@@ -496,6 +505,51 @@ class GeminiOCRViewTests(TestCase):
         )
         self.client = APIClient()
         self.client.force_login(self.teacher)
+
+    def _create_teacher(self, username, approval_status='approved'):
+        user = get_user_model().objects.create_user(
+            username=username,
+            password='test-password-123',
+        )
+        TeacherProfile.objects.create(
+            user=user,
+            approval_status=approval_status,
+        )
+        return user
+
+    def _create_capture_for(self, owner, suffix):
+        session = LessonSession.objects.create(
+            course=self.course,
+            title='OCR Retry %s' % suffix,
+            date=timezone.now().date(),
+            owner=owner,
+        )
+        return Capture.objects.create(
+            session=session,
+            image=SimpleUploadedFile(
+                'board-%s.jpg' % suffix,
+                b'mocked image bytes',
+                content_type='image/jpeg',
+            ),
+            status='failed',
+            ocr_engine='gemini',
+            error_message='Previous sanitized failure',
+        )
+
+    def _failed_capture(self, capture=None):
+        capture = capture or self.capture
+        capture.status = 'failed'
+        capture.ocr_engine = 'gemini'
+        capture.error_message = 'Previous sanitized failure'
+        capture.processed_at = None
+        capture.save(update_fields=[
+            'status', 'ocr_engine', 'error_message', 'processed_at',
+        ])
+        return capture
+
+    def _retry_gemini_url(self, capture=None):
+        capture = capture or self.capture
+        return '/api/captures/%s/retry-gemini/' % capture.pk
 
     def test_manual_gemini_ocr_does_not_overwrite_teacher_text_by_default(self):
         with patch(
@@ -539,3 +593,232 @@ class GeminiOCRViewTests(TestCase):
         self.capture.refresh_from_db()
         self.assertNotIn(secret, self.capture.error_message)
         self.assertEqual(self.capture.extracted_text, 'Teacher correction')
+
+    def test_retry_gemini_denies_anonymous_user(self):
+        with patch('apps.core.views.run_gemini_ocr') as run_gemini:
+            response = APIClient().post(self._retry_gemini_url())
+
+        self.assertEqual(response.status_code, 403)
+        run_gemini.assert_not_called()
+
+    def test_retry_gemini_denies_student_and_unapproved_teacher(self):
+        student = get_user_model().objects.create_user(
+            username='gemini-retry-student',
+            password='test-password-123',
+        )
+        StudentProfile.objects.create(
+            user=student,
+            student_id='GEMINI-RETRY-001',
+            year_level='1st Year',
+            section='A',
+            course=self.course,
+        )
+        pending_teacher = self._create_teacher(
+            'gemini-retry-pending-teacher',
+            approval_status='pending',
+        )
+
+        with patch('apps.core.views.run_gemini_ocr') as run_gemini:
+            for role, user in (
+                ('student', student),
+                ('unapproved teacher', pending_teacher),
+            ):
+                with self.subTest(role=role):
+                    self.client.force_authenticate(user)
+                    response = self.client.post(self._retry_gemini_url())
+                    self.assertEqual(response.status_code, 403)
+
+        run_gemini.assert_not_called()
+
+    def test_retry_gemini_allows_capture_owner_and_admin(self):
+        capture = self._failed_capture()
+        result = {
+            'text': 'New OCR result',
+            'engine': 'gemini',
+            'model': 'gemini-3.1-flash-lite',
+        }
+        admin = get_user_model().objects.create_superuser(
+            username='gemini-retry-admin',
+            password='test-password-123',
+        )
+
+        with patch(
+            'apps.core.views.run_gemini_ocr',
+            return_value=result,
+        ) as run_ocr:
+            for role, user in (
+                ('approved owner', self.teacher),
+                ('admin', admin),
+            ):
+                with self.subTest(role=role):
+                    self._failed_capture(capture)
+                    self.client.force_authenticate(user)
+                    response = self.client.post(self._retry_gemini_url(capture))
+                    self.assertEqual(response.status_code, 200)
+                    expected_call_count = 1 if role == 'approved owner' else 2
+                    self.assertEqual(run_ocr.call_count, expected_call_count)
+
+    def test_retry_gemini_hides_capture_from_another_teacher(self):
+        other_teacher = self._create_teacher('gemini-retry-other-teacher')
+        capture = self._create_capture_for(other_teacher, 'other')
+        result = {
+            'text': 'New OCR result',
+            'engine': 'gemini',
+            'model': 'gemini-3.1-flash-lite',
+        }
+
+        with patch(
+            'apps.core.views.run_gemini_ocr',
+            return_value=result,
+        ) as run_ocr:
+            with self.subTest(role='capture owner'):
+                self.client.force_authenticate(other_teacher)
+                owner_response = self.client.post(self._retry_gemini_url(capture))
+                self.assertEqual(owner_response.status_code, 200)
+                run_ocr.assert_called_once()
+
+            with self.subTest(role='another teacher'):
+                self._failed_capture(capture)
+                self.client.force_authenticate(self.teacher)
+                response = self.client.post(self._retry_gemini_url(capture))
+                self.assertEqual(response.status_code, 404)
+                run_ocr.assert_called_once()
+
+    def test_retry_gemini_rejects_non_failed_capture_states(self):
+        with patch('apps.core.views.run_gemini_ocr') as run_ocr:
+            for capture_status in ('processing', 'queued', 'done'):
+                with self.subTest(capture_status=capture_status):
+                    self.capture.status = capture_status
+                    self.capture.save(update_fields=['status'])
+                    response = self.client.post(self._retry_gemini_url())
+                    self.assertEqual(response.status_code, 409)
+
+        run_ocr.assert_not_called()
+
+    def test_retry_gemini_returns_conflict_if_atomic_claim_fails(self):
+        capture = self._failed_capture()
+        manager_filter = Capture.objects.filter
+        claim_update = Mock(return_value=0)
+
+        def filter_with_lost_claim(*args, **kwargs):
+            if (
+                kwargs.get('pk') == capture.pk
+                and kwargs.get('status') == 'failed'
+            ):
+                return SimpleNamespace(update=claim_update)
+            return manager_filter(*args, **kwargs)
+
+        with patch.object(
+            Capture.objects,
+            'filter',
+            side_effect=filter_with_lost_claim,
+        ), patch('apps.core.views.run_gemini_ocr') as run_ocr:
+            response = self.client.post(self._retry_gemini_url(capture))
+
+        self.assertEqual(response.status_code, 409)
+        claim_update.assert_called_once()
+        self.assertEqual(
+            claim_update.call_args.kwargs.get('status'),
+            'processing',
+        )
+        run_ocr.assert_not_called()
+
+    def test_retry_gemini_success_preserves_teacher_text_and_has_no_side_effects(self):
+        capture = self._failed_capture()
+        session = capture.session
+        session.processing_status = 'awaiting_review'
+        session.save(update_fields=['processing_status'])
+        task_count = ProcessingTask.objects.filter(session=session).count()
+        result = {
+            'text': 'New OCR result',
+            'engine': 'gemini',
+            'model': 'gemini-3.1-flash-lite',
+        }
+        observed_capture_statuses = []
+
+        def run_gemini_after_claim(image_path, capture_id):
+            observed_capture_statuses.append(
+                Capture.objects.get(pk=capture_id).status
+            )
+            return result
+
+        with patch(
+            'apps.core.views.run_gemini_ocr',
+            side_effect=run_gemini_after_claim,
+        ) as run_gemini, patch('apps.core.views.run_ocr') as run_tesseract:
+            response = self.client.post(self._retry_gemini_url(capture))
+
+        with self.subTest(assertion='successful response'):
+            self.assertEqual(response.status_code, 200)
+        with self.subTest(assertion='Gemini call arguments'):
+            run_gemini.assert_called_once_with(
+                capture.image.path,
+                capture_id=capture.pk,
+            )
+        with self.subTest(assertion='claim precedes Gemini call'):
+            self.assertEqual(observed_capture_statuses, ['processing'])
+        run_tesseract.assert_not_called()
+        if response.status_code == 200:
+            self.assertFalse(response.data['saved'])
+        capture.refresh_from_db()
+        with self.subTest(assertion='successful capture state'):
+            self.assertEqual(capture.status, 'done')
+            self.assertEqual(capture.ocr_engine, 'gemini')
+            self.assertEqual(capture.error_message, '')
+            self.assertIsNotNone(capture.processed_at)
+            self.assertEqual(capture.extracted_text, 'Teacher correction')
+            self.assertEqual(capture.original_extracted_text, 'Original OCR result')
+        session.refresh_from_db()
+        self.assertEqual(session.processing_status, 'awaiting_review')
+        self.assertEqual(
+            ProcessingTask.objects.filter(session=session).count(),
+            task_count,
+        )
+
+    def test_retry_gemini_failure_persists_only_sanitized_error(self):
+        capture = self._failed_capture()
+        capture.error_message = ''
+        capture.save(update_fields=['error_message'])
+        session = capture.session
+        session.processing_status = 'awaiting_review'
+        session.save(update_fields=['processing_status'])
+        task_count = ProcessingTask.objects.filter(session=session).count()
+        secret = 'retry-test-secret-not-a-real-credential'
+        provider_text = 'PRIVATE_PROVIDER_BODY: ' + secret
+
+        with patch.dict(os.environ, {'GEMINI_API_KEY': secret}):
+            with patch(
+                'apps.core.views.run_gemini_ocr',
+                side_effect=RuntimeError(provider_text),
+            ) as run_gemini, patch('apps.core.views.run_ocr') as run_tesseract:
+                response = self.client.post(self._retry_gemini_url(capture))
+
+        with self.subTest(assertion='502 response'):
+            self.assertEqual(response.status_code, 502)
+        if response.status_code == 502:
+            detail = response.data['detail']
+        else:
+            detail = response.content.decode()
+        with self.subTest(assertion='Gemini call'):
+            run_gemini.assert_called_once()
+        with self.subTest(assertion='sanitized HTTP detail'):
+            self.assertTrue(detail.startswith('Gemini OCR failed: '))
+            self.assertNotIn(secret, detail)
+            self.assertNotIn('PRIVATE_PROVIDER_BODY', detail)
+
+        capture.refresh_from_db()
+        with self.subTest(assertion='failed capture and sanitized stored error'):
+            self.assertEqual(capture.status, 'failed')
+            stored_error = capture.error_message
+            self.assertTrue(stored_error)
+            self.assertLessEqual(len(stored_error), 500)
+            self.assertNotIn(secret, stored_error)
+            self.assertNotIn('PRIVATE_PROVIDER_BODY', stored_error)
+        with self.subTest(assertion='failure side effects'):
+            session.refresh_from_db()
+            self.assertEqual(session.processing_status, 'awaiting_review')
+            self.assertEqual(
+                ProcessingTask.objects.filter(session=session).count(),
+                task_count,
+            )
+            run_tesseract.assert_not_called()

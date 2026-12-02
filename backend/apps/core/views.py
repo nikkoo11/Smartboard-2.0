@@ -323,6 +323,11 @@ class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     owner_lookup = 'session__owner'
 
+    def get_permissions(self):
+        if self.action == 'retry_gemini':
+            return [IsAuthenticated(), IsAdminOrTeacherRole()]
+        return super().get_permissions()
+
     def _check_session_access(self, serializer):
         session = serializer.validated_data.get('session')
         if session is not None and not can_access_session(self.request.user, session):
@@ -634,6 +639,88 @@ class CaptureViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
         capture.error_message = ''
         capture.save()
         return Response(payload, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='retry-gemini')
+    def retry_gemini(self, request, *args, **kwargs):
+        capture = self.get_object()
+        if capture.status != 'failed':
+            return Response(
+                {'detail': 'Only failed captures can be retried.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        claimed = Capture.objects.filter(
+            pk=capture.pk,
+            status='failed',
+        ).update(
+            status='processing',
+            ocr_engine='gemini',
+            error_message='',
+        )
+        if not claimed:
+            return Response(
+                {'detail': 'Capture retry is already in progress.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        start_gemini = time.time()
+        try:
+            result = run_gemini_ocr(
+                capture.image.path,
+                capture_id=capture.pk,
+            )
+            text = result['text']
+            elapsed_ms = int((time.time() - start_gemini) * 1000)
+            payload = {
+                'source': 'original',
+                'psm': None,
+                'filter': None,
+                'text': text,
+                'confidence': None,
+                'ms': elapsed_ms,
+                'saved': False,
+                'cropped': False,
+                'min_conf': 0,
+                'chars': len(text),
+                'words_dropped': 0,
+                'lines_kept': 0,
+                'lines_dropped': 0,
+                'engine': 'gemini',
+                'model': result.get('model', 'gemini'),
+            }
+            if not text.strip():
+                payload['detail'] = 'No text was detected.'
+
+            capture.status = 'done'
+            capture.ocr_engine = 'gemini'
+            capture.error_message = ''
+            capture.processed_at = timezone.now()
+            capture.save(update_fields=[
+                'status',
+                'ocr_engine',
+                'error_message',
+                'processed_at',
+            ])
+            return Response(payload, status=status.HTTP_200_OK)
+        except Exception as exc:
+            logger.error(
+                'Gemini OCR retry failed for capture %s (%s)',
+                capture.pk,
+                type(exc).__name__,
+            )
+            safe_error = 'Retry failed; provider details were omitted.'
+            Capture.objects.filter(
+                pk=capture.pk,
+                status='processing',
+            ).update(
+                status='failed',
+                ocr_engine='gemini',
+                error_message=safe_error[:500],
+            )
+            return Response(
+                {'detail': 'Gemini OCR failed: %s' % safe_error},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
 
 class PdfDocumentViewSet(OwnedQuerysetMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
                          mixins.DestroyModelMixin, viewsets.GenericViewSet):
