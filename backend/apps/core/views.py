@@ -1563,7 +1563,7 @@ def student_join_section(request):
             enrollment_code.save(update_fields=['use_count', 'updated_at'])
 
             return Response({
-                'detail': 'Successfully enrolled in course.',
+                'detail': "Successfully enrolled in section.",
                 'course': {
                     'code': course.code,
                     'name': course.name,
