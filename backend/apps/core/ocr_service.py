@@ -25,17 +25,105 @@ GEMINI_REQUEST_TIMEOUT_LIMIT_MS = 45000
 GEMINI_OVERALL_DEADLINE_SECONDS = 120
 GEMINI_MAX_ATTEMPTS = 3
 GEMINI_RETRY_AFTER_LIMIT_SECONDS = 30
+GEMINI_DIAGNOSTIC_MESSAGE_MAX_LENGTH = 200
+
+_GEMINI_ERROR_STATUSES = frozenset({
+    'ABORTED',
+    'ALREADY_EXISTS',
+    'CANCELLED',
+    'DATA_LOSS',
+    'DEADLINE_EXCEEDED',
+    'FAILED_PRECONDITION',
+    'INTERNAL',
+    'INVALID_ARGUMENT',
+    'NOT_FOUND',
+    'OK',
+    'OUT_OF_RANGE',
+    'PERMISSION_DENIED',
+    'RESOURCE_EXHAUSTED',
+    'UNAUTHENTICATED',
+    'UNAVAILABLE',
+    'UNKNOWN',
+    'UNIMPLEMENTED',
+})
 
 
-def _sanitize_error(msg: str, key: str = None) -> str:
-    """Strip API keys and sensitive tokens from error strings before logging/responding."""
+def _sanitize_error(msg: str, key: str = None, max_length: int = None) -> str:
+    """Redact common credentials, URLs, and binary payloads from a string."""
     if not msg:
         return 'Unknown error'
-    if key and key in msg:
-        msg = msg.replace(key, '[REDACTED]')
-    msg = re.sub(r'key=[A-Za-z0-9_-]{20,}', 'key=[REDACTED]', msg)
-    msg = re.sub(r'AIza[0-9A-Za-z-_]{35}', '[REDACTED]', msg)
+    msg = str(msg)
+    sensitive_values = (
+        key,
+        os.environ.get('GEMINI_API_KEY'),
+        os.environ.get('DEVICE_TOKEN'),
+    )
+    for value in sensitive_values:
+        if value:
+            msg = msg.replace(value, '[REDACTED]')
+    msg = re.sub(
+        r'(?i)\b(?:data:[^,\s]+;base64,)[A-Za-z0-9+/=_-]+',
+        '[BINARY DATA REDACTED]',
+        msg,
+    )
+    msg = re.sub(
+        r'(?i)\b(?:authorization|proxy-authorization)\s*[:=]\s*'
+        r'(?:bearer|basic|token)?\s*[^\s,;]+(?:\s+[^\s,;]+)?',
+        'Authorization: [REDACTED]',
+        msg,
+    )
+    msg = re.sub(
+        r'(?i)\b(?:bearer|basic)\s+[^\s,;]+',
+        '[CREDENTIAL REDACTED]',
+        msg,
+    )
+    msg = re.sub(
+        r'(?i)\b(api[_-]?key|x-goog-api-key|key|device[_-]?token|'
+        r'access[_-]?token|refresh[_-]?token|client[_-]?secret|'
+        r'password|credential|token)\b\s*[:=]\s*["\']?[^"\'\s,;&]+',
+        r'\1=[REDACTED]',
+        msg,
+    )
+    msg = re.sub(
+        r'(?i)\bhttps?://[^\s<>"\']+',
+        '[URL REDACTED]',
+        msg,
+    )
+    msg = re.sub(r'AIza[0-9A-Za-z_-]{20,}', '[REDACTED]', msg)
+    msg = re.sub(
+        r'(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/]{64,}={0,2}'
+        r'(?![A-Za-z0-9+/=_-])',
+        '[BINARY DATA REDACTED]',
+        msg,
+    )
+    if max_length is not None:
+        msg = msg[:max_length]
     return msg
+
+
+def _safe_error_status(exc: Exception):
+    status = getattr(exc, 'status', None)
+    if isinstance(status, str) and status.strip() in _GEMINI_ERROR_STATUSES:
+        return status.strip()
+    return None
+
+
+def _safe_exception_class(exc: Exception) -> str:
+    class_name = type(exc).__name__
+    if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', class_name):
+        return class_name
+    return 'Exception'
+
+
+def _truncate_diagnostic_message(message: str) -> str:
+    return message[:GEMINI_DIAGNOSTIC_MESSAGE_MAX_LENGTH]
+
+
+def _safe_diagnostic_message() -> str:
+    # Provider messages can echo request data; status fields are logged separately.
+    return _truncate_diagnostic_message(
+        'Provider error details were omitted for safety.'
+    )
 
 
 def run_ocr(image, psm=6, min_conf=0, filter='line'):
@@ -341,14 +429,14 @@ def _emit_gemini_attempt(fields, level=logging.INFO):
 
 
 def _failure_reason(exc: Exception, api_key: str) -> str:
-    status = getattr(exc, 'status', None)
+    status = _safe_error_status(exc)
     if status:
-        return _sanitize_error(str(status), api_key)
+        return status
     if _is_timeout(exc):
         return 'timeout'
     if _is_transient_transport_error(exc):
         return 'transport_error'
-    return type(exc).__name__
+    return _safe_exception_class(exc)
 
 
 def _retry_reason(exc: Exception) -> str:
@@ -426,6 +514,7 @@ def run_gemini_ocr(image_path, model=None, capture_id=None):
             max(1, int(remaining_seconds * 1000)),
         )
         attempt_start = time.monotonic()
+        failure_message = None
         try:
             with genai.Client(
                 api_key=api_key,
@@ -476,10 +565,10 @@ def run_gemini_ocr(image_path, model=None, capture_id=None):
                 ),
                 'duration_ms': duration_ms,
                 'timeout_ms': request_timeout_ms,
-                'error_code': status_code,
                 'http_status': status_code,
-                'error_class': type(exc).__name__,
-                'error_status': _failure_reason(exc, api_key),
+                'exception_class': _safe_exception_class(exc),
+                'error_status': _safe_error_status(exc),
+                'error_message': _safe_diagnostic_message(),
                 'retryable': retryable,
                 'retry_reason': _retry_reason(exc),
                 'retry_delay_ms': (
@@ -490,17 +579,20 @@ def run_gemini_ocr(image_path, model=None, capture_id=None):
                 time.sleep(delay_seconds)
                 continue
             if deadline_exhausted:
-                raise RuntimeError(
+                failure_message = (
                     'Gemini OCR could not complete within the %d-second overall deadline.'
                     % GEMINI_OVERALL_DEADLINE_SECONDS
-                ) from None
-            if _is_timeout(exc):
-                message = 'Gemini OCR request timed out after %d attempt(s).' % attempt
+                )
+            elif _is_timeout(exc):
+                failure_message = (
+                    'Gemini OCR request timed out after %d attempt(s).' % attempt
+                )
             else:
-                message = 'Gemini OCR request failed (%s) after %d attempt(s).' % (
+                failure_message = 'Gemini OCR request failed (%s) after %d attempt(s).' % (
                     _failure_reason(exc, api_key), attempt
                 )
-            raise RuntimeError(message) from None
+        if failure_message is not None:
+            raise RuntimeError(failure_message)
 
         text = _response_text(response)
         usage = getattr(response, 'usage_metadata', None)

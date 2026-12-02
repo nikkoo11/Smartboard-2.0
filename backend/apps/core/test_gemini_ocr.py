@@ -1,8 +1,11 @@
+import base64
 import contextlib
+import datetime
 import io
 import json
 import os
 import tempfile
+import traceback
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -35,7 +38,7 @@ def _response(text='Recognized text'):
     )
 
 
-def _api_error(code, status, details=None, headers=None):
+def _api_error(code, status, details=None, headers=None, message=None):
     body = {
         'error': {
             'code': code,
@@ -43,6 +46,8 @@ def _api_error(code, status, details=None, headers=None):
             'details': details or [],
         },
     }
+    if message is not None:
+        body['error']['message'] = message
     response = SimpleNamespace(
         headers=headers or {},
         status_code=code,
@@ -128,6 +133,42 @@ class GeminiOCRServiceTests(SimpleTestCase):
         self.assertEqual(record['finish_reason'], 'STOP')
         self.assertNotIn('test-key-not-a-real-credential', logs.records[0].getMessage())
 
+    def test_sanitizer_redacts_credentials_urls_binary_data_and_truncates(self):
+        api_key = 'AIza' + ('A' * 35)
+        bearer_token = 'bearer-fake-token-123'
+        device_token = 'device-shared-fake-456'
+        image_base64 = base64.b64encode(b'fake image bytes').decode('ascii')
+        raw_message = (
+            'api_key=%s; Authorization: Bearer %s; device_token=%s; '
+            'https://example.invalid/ocr?key=%s&access_token=%s; '
+            'data:image/png;base64,%s; %s'
+        ) % (
+            api_key,
+            bearer_token,
+            device_token,
+            api_key,
+            bearer_token,
+            image_base64,
+            'x' * 300,
+        )
+
+        with patch.dict(os.environ, {
+            'GEMINI_API_KEY': api_key,
+            'DEVICE_TOKEN': device_token,
+        }):
+            sanitized = ocr_service._sanitize_error(
+                raw_message, key=api_key, max_length=200
+            )
+
+        for secret in (api_key, bearer_token, device_token, image_base64):
+            self.assertNotIn(secret, sanitized)
+        self.assertIn('[URL REDACTED]', sanitized)
+        self.assertLessEqual(len(sanitized), 200)
+        self.assertEqual(
+            ocr_service._truncate_diagnostic_message('x' * 250),
+            'x' * 200,
+        )
+
     def test_model_override_is_ignored_and_only_one_configured_model_is_used(self):
         with patch('google.genai.Client') as client_factory:
             client = self._client(client_factory, response=_response())
@@ -193,10 +234,109 @@ class GeminiOCRServiceTests(SimpleTestCase):
         ))
         records = [json.loads(record.getMessage()) for record in logs.records]
         self.assertEqual([record['attempt'] for record in records], [1, 2, 3])
+        self.assertTrue(all(record['max_attempts'] == 3 for record in records))
         self.assertEqual(records[0]['outcome'], 'retry_scheduled')
-        self.assertEqual(records[0]['error_code'], 503)
         self.assertEqual(records[0]['http_status'], 503)
+        self.assertEqual(records[0]['exception_class'], 'APIError')
+        self.assertEqual(records[0]['error_status'], 'UNAVAILABLE')
+        self.assertTrue(records[0]['retryable'])
+        self.assertEqual(records[0]['retry_reason'], 'transient_http_status')
+        self.assertEqual(records[0]['retry_delay_ms'], 1100)
+        self.assertIsNone(records[-1]['retry_delay_ms'])
+        self.assertGreaterEqual(records[0]['duration_ms'], 0)
+        timestamp = datetime.datetime.fromisoformat(records[0]['timestamp'])
+        self.assertEqual(timestamp.utcoffset(), datetime.timedelta(0))
+        self.assertLessEqual(len(records[0]['error_message']), 200)
+        self.assertNotIn('error_code', records[0])
         self.assertEqual(records[-1]['outcome'], 'failed')
+
+    def test_failure_logs_safe_diagnostics_without_exception_payload(self):
+        api_key = 'AIza' + ('B' * 35)
+        bearer_token = 'fake-bearer-secret-789'
+        device_token = 'fake-device-shared-token-012'
+        prompt = 'PRIVATE_PROMPT_TEXT_9f3a'
+        ocr_text = 'PRIVATE_OCR_TEXT_4c8b'
+        response_body_text = 'PRIVATE_RESPONSE_BODY_7d2e'
+        image_base64 = base64.b64encode(b'private fake image').decode('ascii')
+        unsafe_message = (
+            'Authorization: Bearer %s; device_token=%s; '
+            'https://example.invalid/path?key=%s; '
+            'data:image/png;base64,%s; %s; %s; %s'
+        ) % (
+            bearer_token,
+            device_token,
+            api_key,
+            image_base64,
+            prompt,
+            ocr_text,
+            response_body_text,
+        )
+        failure = _api_error(
+            400,
+            'INVALID_ARGUMENT',
+            details=[{
+                'body': unsafe_message,
+                'image_bytes': b'private image bytes',
+            }],
+            message=unsafe_message,
+        )
+
+        with patch('google.genai.Client') as client_factory:
+            self._client(client_factory, side_effect=failure)
+            with patch.dict(os.environ, {
+                'GEMINI_API_KEY': api_key,
+                'GEMINI_OCR_MODEL': 'gemini-3.1-flash-lite',
+                'DEVICE_TOKEN': device_token,
+            }):
+                with self.assertLogs(
+                    'smartboard.gemini_ocr', level='WARNING'
+                ) as logs:
+                    with self.assertRaises(RuntimeError) as raised:
+                        ocr_service.run_gemini_ocr(self.image_path)
+
+        error = raised.exception
+        self.assertEqual(
+            str(error),
+            'Gemini OCR request failed (INVALID_ARGUMENT) after 1 attempt(s).',
+        )
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+
+        record = json.loads(logs.records[0].getMessage())
+        self.assertEqual(record['http_status'], 400)
+        self.assertEqual(record['error_status'], 'INVALID_ARGUMENT')
+        self.assertEqual(record['exception_class'], 'APIError')
+        self.assertEqual(
+            record['error_message'],
+            'Provider error details were omitted for safety.',
+        )
+        self.assertEqual(record['attempt'], 1)
+        self.assertEqual(record['max_attempts'], 3)
+        self.assertFalse(record['retryable'])
+        self.assertEqual(record['retry_reason'], 'not_retryable')
+        self.assertIsNone(record['retry_delay_ms'])
+        self.assertIn('timestamp', record)
+        self.assertIn('duration_ms', record)
+        self.assertNotIn('error_code', record)
+        self.assertNotIn('error_class', record)
+
+        diagnostic_output = (
+            logs.records[0].getMessage()
+            + repr(error)
+            + ''.join(traceback.format_exception(error))
+        )
+        for sensitive_value in (
+            api_key,
+            bearer_token,
+            device_token,
+            image_base64,
+            prompt,
+            ocr_text,
+            response_body_text,
+            'private image bytes',
+            unsafe_message,
+        ):
+            self.assertNotIn(sensitive_value, diagnostic_output)
 
     def test_only_structured_per_minute_429_errors_are_retryable(self):
         per_minute_error = _api_error(
