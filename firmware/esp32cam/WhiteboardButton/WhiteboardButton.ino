@@ -25,7 +25,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ILI9341.h>
 
-// Include secrets (Wi-Fi credentials, Django host, device token).
+// Include secrets (Wi-Fi credentials, Django hosts, device token).
 // Create secrets.h from secrets.h.example - it is gitignored.
 #include "secrets.h"
 
@@ -51,19 +51,22 @@ const unsigned long LONG_PRESS_MS = 1500;
 Adafruit_ILI9341 tft = Adafruit_ILI9341(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCK, TFT_RST, TFT_MISO);
 
 // =====================================================
-// 4. COLOR CONSTANTS (RGB565)
+// 4. COLOR CONSTANTS (RGB565 - Dark Slate Theme)
 // =====================================================
 
+const uint16_t COLOR_BG         = 0x0841;
+const uint16_t COLOR_PANEL      = 0x10A2;
+const uint16_t COLOR_BORDER     = 0x39E7;
 const uint16_t COLOR_BLACK      = 0x0000;
 const uint16_t COLOR_WHITE      = 0xFFFF;
-const uint16_t COLOR_GRAY       = 0x8410;
+const uint16_t COLOR_GRAY       = 0x9CF3;
 const uint16_t COLOR_BLUE       = 0x001F;
 const uint16_t COLOR_CYAN       = 0x07FF;
 const uint16_t COLOR_GREEN      = 0x07E0;
 const uint16_t COLOR_YELLOW     = 0xFFE0;
 const uint16_t COLOR_ORANGE     = 0xFD20;
 const uint16_t COLOR_RED        = 0xF800;
-const uint16_t COLOR_AMBER      = 0xFFE0;
+const uint16_t COLOR_AMBER      = 0xFEA0;
 
 // =====================================================
 // 5. SCREEN STATE MACHINE
@@ -87,42 +90,30 @@ enum ScreenState {
 };
 
 ScreenState currentScreen = SCREEN_BOOT;
-ScreenState prevScreen = SCREEN_BOOT;
 
 // =====================================================
-// 6. DISPLAY STATE
+// 6. DISPLAY, HOST & POLLING STATE
 // =====================================================
 
 bool lcdInitialized = false;
 unsigned long lastLcdUpdate = 0;
-const unsigned long LCD_UPDATE_INTERVAL_MS = 200;
-
-// Progress bar geometry
-const int BAR_X     = 40;
-const int BAR_Y     = 120;
-const int BAR_W     = 240;
-const int BAR_H     = 20;
-const int BAR_BG_X  = 40;
-const int BAR_BG_Y  = 120;
-const int BAR_BG_W  = 240;
-const int BAR_BG_H  = 20;
-
-int   lastProgress = -1;
-char  lastDetail[96] = "";
-int   lastCaptureCount = -1;
+const unsigned long LCD_UPDATE_INTERVAL_MS = 100;
 
 bool  wifiConnected = false;
 bool  serverReachable = false;
 bool  serverAuthFailed = false;
 int   serverFailureCount = 0;
 
-// Dashboard state (persistent 320x240 layout, partial updates)
-String dashWifiStatus     = "Disconnected";
+int activeHostIndex = 0;
+
+String dashWifiStatus     = "Offline";
 String dashServerStatus   = "Offline";
 String dashSessionStatus  = "Idle";
-String dashDeviceState    = "Ready";
-String dashMainMessage    = "SmartBoard";
-String dashMainSubMessage = "Waiting...";
+String dashDeviceState    = "Boot";
+String dashMainMessage    = "BOOTING";
+String dashMainSubMessage = "Initializing...";
+
+String prevHeaderBadge    = "";
 String prevWifiStatus     = "";
 String prevServerStatus   = "";
 String prevSessionStatus  = "";
@@ -138,14 +129,14 @@ const unsigned long PROCESSING_POLL_INTERVAL_MS = 2000;
 
 int   captureCount = 0;
 int   pendingCommandAgeSeconds = -1;
-bool  captureCommandPending = false;  // true while a capture command is unresolved
-// Unresolved-command info reported by the backend (device/status).
-// 'unresolved_command' is true while a command is pending OR processing.
-// 'Known' distinguishes a real false from a missing field (old backend),
-// so we can fall back to the age heuristic when the field is absent.
+bool  captureCommandPending = false;
 bool  captureCommandUnresolved = false;
 bool  captureCommandUnresolvedKnown = false;
-bool  captureCommandUnresolvedPending = false;  // unresolved AND still 'pending' (unclaimed)
+bool  captureCommandUnresolvedPending = false;
+
+String lastStageDetail = "";
+String lastErrorSummary = "";
+int    lastProgress = 0;
 
 // Button state tracking
 bool stableButtonState = HIGH;
@@ -158,19 +149,6 @@ bool processingLock = false;
 // =====================================================
 // 6b. WI-FI CONNECTION STATE MACHINE (non-blocking, event-driven)
 // =====================================================
-//
-// States:
-//   IDLE       -> not connected, no attempt running
-//   CONNECTING -> WiFi.begin() issued, waiting for a WiFi event or timeout
-//   CONNECTED  -> link is up (GOT_IP seen)
-//   FAILED     -> attempt concluded; wait retry interval, then retry
-//
-// Auto-reconnect is DISABLED so the driver performs exactly one attempt per
-// WiFi.begin() and then goes idle. A new WiFi.begin() is only issued from
-// IDLE/FAILED (i.e. after a DISCONNECTED event or a timeout that already
-// stopped the driver), never while the driver is still connecting. This
-// prevents both the "wifi:sta is connecting, return error" condition and the
-// premature failure that came from polling WiFi.status().
 
 enum WifiConnState {
   WIFI_STATE_IDLE,
@@ -182,16 +160,86 @@ enum WifiConnState {
 WifiConnState wifiState = WIFI_STATE_IDLE;
 unsigned long wifiAttemptStart = 0;
 unsigned long wifiRetryAt = 0;
-const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;  // abort a stuck attempt after 15s
-const unsigned long WIFI_RETRY_INTERVAL_MS  = 10000;  // wait 10s before retrying a failure
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
+const unsigned long WIFI_RETRY_INTERVAL_MS  = 10000;
 
-// Flags written by the async Wi-Fi event handler (volatile: touched in ISR/task ctx).
+int activeWifiIndex = 0;
+int wifiFailedAttempts = 0;
+
 volatile bool     wifiGotIp        = false;
 volatile bool     wifiDisconnected = false;
 volatile bool     wifiStaStarted   = false;
 volatile uint8_t  wifiLastReason   = 0;
 
-// Human-readable mapping for the common ESP-IDF wifi_err_reason_t codes.
+static bool hasFallbackWifi() {
+  return (WIFI_SSID_FALLBACK != nullptr && WIFI_SSID_FALLBACK[0] != '\0');
+}
+
+static const char* getActiveWifiSsid() {
+  if (activeWifiIndex == 1 && hasFallbackWifi()) {
+    return WIFI_SSID_FALLBACK;
+  }
+  return WIFI_SSID;
+}
+
+static const char* getActiveWifiPassword() {
+  if (activeWifiIndex == 1 && hasFallbackWifi()) {
+    return WIFI_PASSWORD_FALLBACK;
+  }
+  return WIFI_PASSWORD;
+}
+
+static void switchWifiNetwork() {
+  if (!hasFallbackWifi()) {
+    activeWifiIndex = 0;
+    return;
+  }
+  activeWifiIndex = (activeWifiIndex == 0) ? 1 : 0;
+  Serial.printf("[WiFi] Switching target SSID to: %s\n", getActiveWifiSsid());
+}
+
+static bool hasFallbackHost() {
+  return (DJANGO_HOST_FALLBACK != nullptr && DJANGO_HOST_FALLBACK[0] != '\0');
+}
+
+static const char* getActiveDjangoHost() {
+  if (activeWifiIndex == 1 && hasFallbackHost()) {
+    return DJANGO_HOST_FALLBACK;
+  }
+  if (activeHostIndex == 1 && hasFallbackHost()) {
+    return DJANGO_HOST_FALLBACK;
+  }
+  return DJANGO_HOST;
+}
+
+static void switchDjangoHost() {
+  if (!hasFallbackHost()) {
+    activeHostIndex = 0;
+    return;
+  }
+  activeHostIndex = (activeHostIndex == 0) ? 1 : 0;
+  Serial.printf("[HTTP] Switching Django host to: %s\n", getActiveDjangoHost());
+}
+
+static void applyIpConfigForActiveWifi() {
+  if (activeWifiIndex == 1 && hasFallbackWifi()) {
+    // Fallback network (e.g., 192.168.68.x subnet): use DHCP so IP and gateway match.
+    WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
+    Serial.println("[WiFi] Using DHCP for fallback network.");
+  } else {
+    // Primary network (192.168.0.x subnet): static IP for ESP32.
+    IPAddress local_IP(192, 168, 0, 103);
+    IPAddress gateway(192, 168, 0, 1);
+    IPAddress subnet(255, 255, 255, 0);
+    IPAddress primaryDNS(192, 168, 0, 1);
+    if (WiFi.config(local_IP, gateway, subnet, primaryDNS)) {
+      Serial.println("[WiFi] Static IP configured: 192.168.0.103 (gateway 192.168.0.1).");
+    } else {
+      Serial.println("[WiFi] ERROR: Static IP configuration failed.");
+    }
+  }
+}
+
 static const char* wifiReasonText(uint8_t reason) {
   switch (reason) {
     case 1:   return "UNSPECIFIED";
@@ -216,7 +264,6 @@ static const char* wifiReasonText(uint8_t reason) {
   }
 }
 
-// Wi-Fi event callback (registered once in setup).
 static void onWifiEvent(arduino_event_t *event) {
   if (!event) return;
   switch (event->event_id) {
@@ -236,6 +283,8 @@ static void onWifiEvent(arduino_event_t *event) {
       wifiLastReason = event->event_info.wifi_sta_disconnected.reason;
       wifiDisconnected = true;
       wifiGotIp = false;
+      wifiConnected = false;
+      serverReachable = false;
       Serial.print("[WiFi] DISCONNECTED reason=");
       Serial.print((unsigned int)wifiLastReason);
       Serial.print(" (");
@@ -249,159 +298,289 @@ static void onWifiEvent(arduino_event_t *event) {
 }
 
 // =====================================================
-// 7. HELPER: TEXT WIDTH (for centering)
+// 7. HELPER: TEXT CENTERING & SCALING
 // =====================================================
 
-static int textWidth(const char* str, uint8_t size) {
+static int centeredX(const char* str, uint8_t size, int boxLeft, int boxWidth) {
   int16_t x1, y1;
   uint16_t w, h;
   tft.setTextSize(size);
   tft.getTextBounds(str, 0, 0, &x1, &y1, &w, &h);
-  return (int)w;
+  int x = boxLeft + (boxWidth - (int)w) / 2;
+  return (x < boxLeft + 4) ? (boxLeft + 4) : x;
+}
+
+static uint8_t fitHeadlineSize(const String& msg, int maxWidth) {
+  if (msg.length() <= 11) {
+    int16_t x1, y1;
+    uint16_t w, h;
+    tft.setTextSize(3);
+    tft.getTextBounds(msg.c_str(), 0, 0, &x1, &y1, &w, &h);
+    if ((int)w <= maxWidth) return 3;
+  }
+  return 2;
 }
 
 // =====================================================
 // 8. DASHBOARD DRAWING (persistent 320x240 layout)
 // =====================================================
-//
-// Layout:
-//   HEADER:    y=0-40   SMARTBOARD title + STATE
-//   STATUS:    y=40-118 Wi-Fi / Server / Session / Device
-//   MAIN PANEL: y=122-240 large message + sub message
-//
-// Static elements drawn once; values updated via updateDashboard().
 
 static void drawDashboardStatic() {
-  tft.fillScreen(COLOR_BLACK);
+  tft.fillScreen(COLOR_BG);
 
-  // Outer border
-  tft.drawRect(0, 0, 320, 240, COLOR_WHITE);
+  tft.fillRect(4, 4, 312, 30, COLOR_PANEL);
+  tft.drawRoundRect(4, 4, 312, 30, 4, COLOR_BORDER);
 
-  // --- HEADER (y=0-40) ---
-  tft.drawRect(0, 0, 320, 40, COLOR_WHITE);
-  tft.drawLine(0, 40, 320, 40, COLOR_WHITE);
-
-  tft.setCursor(8, 8);
+  tft.setCursor(12, 12);
   tft.setTextSize(2);
-  tft.setTextColor(COLOR_CYAN, COLOR_BLACK);
-  tft.println("SMARTBOARD");
+  tft.setTextColor(COLOR_CYAN, COLOR_PANEL);
+  tft.print("SMARTBOARD");
 
-  tft.setCursor(200, 8);
-  tft.setTextSize(1);
-  tft.setTextColor(COLOR_WHITE, COLOR_BLACK);
-  tft.print("STATE:");
+  tft.fillRect(4, 40, 312, 84, COLOR_PANEL);
+  tft.drawRoundRect(4, 40, 312, 84, 4, COLOR_BORDER);
+  tft.drawFastHLine(6, 82, 308, COLOR_BORDER);
+  tft.drawFastVLine(160, 42, 80, COLOR_BORDER);
 
-  // --- STATUS PANEL (y=40-118) ---
-  tft.drawRect(0, 40, 320, 78, COLOR_WHITE);
-  tft.drawLine(0, 80, 320, 80, COLOR_WHITE);
-  tft.drawLine(0, 118, 320, 118, COLOR_WHITE);
+  const char* cellLabels[4] = { "WI-FI", "SERVER", "SESSION", "DEVICE" };
+  const int cellX[4] = { 12, 168, 12, 168 };
+  const int cellY[4] = { 46, 46, 88, 88 };
 
-  const char* labels[4] = { "Wi-Fi:", "Server:", "Session:", "Device:" };
   for (int i = 0; i < 4; i++) {
-    int y = 52 + i * 20;
-    tft.setCursor(10, y);
+    tft.setCursor(cellX[i], cellY[i]);
     tft.setTextSize(1);
-    tft.setTextColor(COLOR_GRAY, COLOR_BLACK);
-    tft.println(labels[i]);
+    tft.setTextColor(COLOR_GRAY, COLOR_PANEL);
+    tft.print(cellLabels[i]);
   }
 
-  // --- MAIN PANEL (y=122-240) ---
-  tft.drawRect(0, 122, 320, 118, COLOR_WHITE);
+  tft.fillRect(4, 130, 312, 106, COLOR_PANEL);
+  tft.drawRoundRect(4, 130, 312, 106, 4, COLOR_BORDER);
+  tft.drawFastHLine(16, 194, 288, COLOR_BORDER);
 
+  prevHeaderBadge    = "";
+  prevWifiStatus     = "";
+  prevServerStatus   = "";
+  prevSessionStatus  = "";
+  prevDeviceState    = "";
+  prevMainMessage    = "";
+  prevMainSubMessage = "";
   dashboardStaticDrawn = true;
 }
 
-static void drawDashboardValue(int row, const String& value, uint16_t color) {
-  int y = 52 + row * 20;
-  tft.fillRect(110, y - 2, 200, 18, COLOR_BLACK);
-  tft.setCursor(110, y);
-  tft.setTextSize(1);
-  tft.setTextColor(color, COLOR_BLACK);
-  tft.print(value);
+static void drawCellValue(int cellIdx, const String& value, uint16_t color) {
+  const int valX[4] = { 12, 168, 12, 168 };
+  const int valY[4] = { 60, 60, 102, 102 };
+  const int valW[4] = { 142, 142, 142, 142 };
+
+  tft.fillRect(valX[cellIdx], valY[cellIdx], valW[cellIdx], 16, COLOR_PANEL);
+  tft.setCursor(valX[cellIdx], valY[cellIdx]);
+  tft.setTextSize(2);
+  tft.setTextColor(color, COLOR_PANEL);
+
+  String shown = value;
+  if (shown.length() > 11) {
+    shown = shown.substring(0, 11);
+  }
+  tft.print(shown);
 }
 
+// =====================================================
+// 9. STATE SYNC & RENDERER
+// =====================================================
 
-// =====================================================
-// 9. SCREEN RENDERER
-// =====================================================
+static void syncDashboardFromState() {
+  dashWifiStatus = wifiConnected ? "Connected" : "Offline";
+
+  if (!wifiConnected) {
+    dashServerStatus = "Offline";
+  } else if (serverAuthFailed || currentScreen == SCREEN_AUTH_FAILED) {
+    dashServerStatus = "Auth Err";
+  } else if (currentScreen == SCREEN_SERVER_ERROR) {
+    dashServerStatus = "5xx Err";
+  } else if (!serverReachable || currentScreen == SCREEN_SERVER_OFFLINE) {
+    dashServerStatus = "Unreach";
+  } else {
+    dashServerStatus = "Online";
+  }
+
+  switch (currentScreen) {
+    case SCREEN_BOOT:
+      dashDeviceState    = "Boot";
+      dashSessionStatus  = "Init";
+      dashMainMessage    = "BOOTING";
+      dashMainSubMessage = "Initializing display and Wi-Fi...";
+      break;
+
+    case SCREEN_NO_WIFI:
+      dashDeviceState    = "No Wi-Fi";
+      dashSessionStatus  = "--";
+      dashMainMessage    = "NO WI-FI";
+      dashMainSubMessage = String("Trying ") + getActiveWifiSsid() + "...";
+      break;
+
+    case SCREEN_SERVER_OFFLINE:
+      dashDeviceState    = "Srv Down";
+      dashSessionStatus  = "--";
+      dashMainMessage    = "SERVER OFFLINE";
+      dashMainSubMessage = String("Host ") + getActiveDjangoHost() + " unreachable";
+      break;
+
+    case SCREEN_SERVER_ERROR:
+      dashDeviceState    = "Srv Err";
+      dashSessionStatus  = "--";
+      dashMainMessage    = "SERVER ERROR";
+      dashMainSubMessage = "Backend returned 5xx error";
+      break;
+
+    case SCREEN_AUTH_FAILED:
+      dashDeviceState    = "Auth Err";
+      dashSessionStatus  = "--";
+      dashMainMessage    = "AUTH FAILED";
+      dashMainSubMessage = "Check DEVICE_TOKEN in secrets.h";
+      break;
+
+    case SCREEN_NO_SESSION:
+      dashDeviceState    = "Idle";
+      dashSessionStatus  = "None";
+      dashMainMessage    = "NO SESSION";
+      dashMainSubMessage = "Short press to re-check session";
+      break;
+
+    case SCREEN_NO_BROWSER:
+      dashDeviceState    = "No View";
+      dashSessionStatus  = "Active";
+      dashMainMessage    = "NO BROWSER";
+      dashMainSubMessage = "Short: capture | Long: end session";
+      break;
+
+    case SCREEN_CAPTURE_SENT:
+      dashDeviceState    = "Queued";
+      dashSessionStatus  = "Active";
+      dashMainMessage    = "CAPTURE SENT";
+      dashMainSubMessage = "Waiting for capture completion...";
+      break;
+
+    case SCREEN_ENDING:
+      dashDeviceState    = "Ending";
+      dashSessionStatus  = "Closing";
+      dashMainMessage    = "ENDING...";
+      dashMainSubMessage = "Closing session and starting job";
+      break;
+
+    case SCREEN_PROCESSING:
+      dashDeviceState    = "Busy";
+      dashSessionStatus  = "OCR/PDF";
+      dashMainMessage    = "PROCESSING";
+      dashMainSubMessage = (lastStageDetail.length() > 0)
+                             ? lastStageDetail
+                             : "Running OCR and PDF generation...";
+      break;
+
+    case SCREEN_RETRYING:
+      dashDeviceState    = "Retry";
+      dashSessionStatus  = "Queue";
+      dashMainMessage    = "RETRYING";
+      dashMainSubMessage = "Re-queuing failed processing...";
+      break;
+
+    case SCREEN_DONE:
+      dashDeviceState    = "Done";
+      dashSessionStatus  = "Complete";
+      dashMainMessage    = "COMPLETED";
+      dashMainSubMessage = "PDF ready in archive";
+      break;
+
+    case SCREEN_FAILED:
+      dashDeviceState    = "Failed";
+      dashSessionStatus  = "Error";
+      dashMainMessage    = "FAILED";
+      dashMainSubMessage = (lastErrorSummary.length() > 0)
+                             ? lastErrorSummary
+                             : "Long press to retry processing";
+      break;
+
+    case SCREEN_READY:
+    default:
+      dashDeviceState    = "Ready";
+      dashSessionStatus  = (captureCount > 0) ? ("Cap:" + String(captureCount)) : "Ready";
+      dashMainMessage    = "READY";
+      dashMainSubMessage = "Short: capture | Long: end session";
+      break;
+  }
+}
 
 static void updateDashboard() {
   if (!dashboardStaticDrawn) {
     drawDashboardStatic();
   }
 
-  // Header STATE value
-  if (dashDeviceState != prevDeviceState) {
-    tft.fillRect(245, 6, 70, 18, COLOR_BLACK);
-    tft.setCursor(245, 6);
-    tft.setTextSize(1);
-    tft.setTextColor(COLOR_YELLOW, COLOR_BLACK);
-    tft.print(dashDeviceState);
-    prevDeviceState = dashDeviceState;
+  if (dashDeviceState != prevHeaderBadge) {
+    tft.fillRect(196, 8, 114, 22, COLOR_PANEL);
+    uint16_t badgeColor = COLOR_YELLOW;
+    if (dashDeviceState == "Ready") badgeColor = COLOR_GREEN;
+    else if (!wifiConnected || dashDeviceState == "Auth Err" || dashDeviceState == "Failed") badgeColor = COLOR_RED;
+    else if (dashDeviceState == "Busy" || dashDeviceState == "Queued" || dashDeviceState == "Ending") badgeColor = COLOR_CYAN;
+
+    tft.setCursor(200, 12);
+    tft.setTextSize(2);
+    tft.setTextColor(badgeColor, COLOR_PANEL);
+    String badge = dashDeviceState;
+    if (badge.length() > 9) badge = badge.substring(0, 9);
+    tft.print(badge);
+    prevHeaderBadge = dashDeviceState;
   }
 
-  // Wi-Fi status
-  uint16_t wifiColor = (dashWifiStatus == "Connected") ? COLOR_GREEN : COLOR_RED;
   if (dashWifiStatus != prevWifiStatus) {
-    drawDashboardValue(0, dashWifiStatus, wifiColor);
+    drawCellValue(0, dashWifiStatus, wifiConnected ? COLOR_GREEN : COLOR_RED);
     prevWifiStatus = dashWifiStatus;
   }
 
-  // Server status
-  uint16_t serverColor = COLOR_GRAY;
-  if (dashServerStatus == "Online") serverColor = COLOR_GREEN;
-  else if (dashServerStatus == "Offline") serverColor = COLOR_RED;
-  else if (dashServerStatus == "Auth Failed") serverColor = COLOR_RED;
-  else if (dashServerStatus == "Error") serverColor = COLOR_AMBER;
   if (dashServerStatus != prevServerStatus) {
-    drawDashboardValue(1, dashServerStatus, serverColor);
+    uint16_t sColor = COLOR_GRAY;
+    if (dashServerStatus == "Online") sColor = COLOR_GREEN;
+    else if (dashServerStatus == "5xx Err") sColor = COLOR_AMBER;
+    else if (dashServerStatus == "Offline" || dashServerStatus == "Unreach" || dashServerStatus == "Auth Err") sColor = COLOR_RED;
+    drawCellValue(1, dashServerStatus, sColor);
     prevServerStatus = dashServerStatus;
   }
 
-  // Session status
   if (dashSessionStatus != prevSessionStatus) {
-    drawDashboardValue(2, dashSessionStatus, COLOR_CYAN);
+    drawCellValue(2, dashSessionStatus, COLOR_CYAN);
     prevSessionStatus = dashSessionStatus;
   }
 
-  // Device state (status panel row 3)
   if (dashDeviceState != prevDeviceState) {
-    drawDashboardValue(3, dashDeviceState, COLOR_YELLOW);
+    drawCellValue(3, dashDeviceState, COLOR_YELLOW);
     prevDeviceState = dashDeviceState;
   }
 
-  // Main panel message
   if (dashMainMessage != prevMainMessage) {
-    tft.fillRect(10, 134, 300, 22, COLOR_BLACK);
-    int w = textWidth(dashMainMessage.c_str(), 3);
-    tft.setCursor(160 - w / 2, 134);
-    tft.setTextSize(3);
-    tft.setTextColor(COLOR_WHITE, COLOR_BLACK);
+    tft.fillRect(10, 138, 300, 48, COLOR_PANEL);
+    uint8_t sz = fitHeadlineSize(dashMainMessage, 292);
+    int x = centeredX(dashMainMessage.c_str(), sz, 10, 300);
+    int y = (sz == 3) ? 150 : 154;
+    tft.setCursor(x, y);
+    tft.setTextSize(sz);
+    tft.setTextColor(COLOR_WHITE, COLOR_PANEL);
     tft.print(dashMainMessage);
     prevMainMessage = dashMainMessage;
   }
 
-  // Main panel sub message
   if (dashMainSubMessage != prevMainSubMessage) {
-    tft.fillRect(10, 162, 300, 16, COLOR_BLACK);
-    tft.setCursor(10, 162);
+    tft.fillRect(10, 198, 300, 32, COLOR_PANEL);
+    tft.setCursor(14, 208);
     tft.setTextSize(1);
-    tft.setTextColor(COLOR_GRAY, COLOR_BLACK);
-    tft.print(dashMainSubMessage);
+    tft.setTextColor(COLOR_GRAY, COLOR_PANEL);
+    String sub = dashMainSubMessage;
+    if (sub.length() > 46) sub = sub.substring(0, 46);
+    tft.print(sub);
     prevMainSubMessage = dashMainSubMessage;
   }
 }
 
 // =====================================================
-// 9. SCREEN RENDERER (deprecated - replaced by updateDashboard)
-// =====================================================
-
-
-// =====================================================
 // 10. NETWORK MONITORING (non-blocking)
 // =====================================================
 
-// Human-readable Wi-Fi authentication type for scan diagnostics.
 static const char* wifiAuthText(wifi_auth_mode_t auth) {
   switch (auth) {
     case WIFI_AUTH_OPEN:            return "OPEN";
@@ -416,9 +595,6 @@ static const char* wifiAuthText(wifi_auth_mode_t auth) {
   }
 }
 
-// One-shot 2.4 GHz scan. Run once in setup BEFORE the first connection
-// attempt (blocking scan is acceptable there; never while connecting).
-// Prints each detected network and whether the configured SSID is present.
 static void scanWifiNetworks() {
   Serial.println("[WiFi] Scanning for 2.4 GHz networks...");
   int n = WiFi.scanNetworks();
@@ -427,7 +603,8 @@ static void scanWifiNetworks() {
     return;
   }
   Serial.printf("[WiFi] Detected %d network(s):\n", n);
-  bool configuredFound = false;
+  bool primaryFound = false;
+  bool fallbackFound = false;
   for (int i = 0; i < n; i++) {
     String ssid    = WiFi.SSID(i);
     int32_t rssi   = WiFi.RSSI(i);
@@ -435,67 +612,70 @@ static void scanWifiNetworks() {
     wifi_auth_mode_t auth = WiFi.encryptionType(i);
     Serial.printf("  %d) \"%s\"  RSSI=%d dBm  ch=%d  auth=%s\n",
                   i + 1, ssid.c_str(), (int)rssi, (int)channel, wifiAuthText(auth));
-    if (ssid == WIFI_SSID) configuredFound = true;
+    if (ssid == WIFI_SSID) primaryFound = true;
+    if (hasFallbackWifi() && ssid == WIFI_SSID_FALLBACK) fallbackFound = true;
   }
   WiFi.scanDelete();
 
-  if (configuredFound) {
-    Serial.printf("[WiFi] Configured SSID \"%s\" WAS found in the 2.4 GHz scan.\n", WIFI_SSID);
-  } else {
-    Serial.printf("[WiFi] Configured SSID \"%s\" was NOT found in the 2.4 GHz scan.\n", WIFI_SSID);
-    Serial.println("[WiFi] The ESP32-S3 only supports 2.4 GHz (802.11 b/g/n). A 5 GHz-only SSID (e.g. a name ending in \"_5G\") cannot be detected.");
-    Serial.println("[WiFi] Set WIFI_SSID in secrets.h to the 2.4 GHz network name, then reflash.");
+  Serial.printf("[WiFi] Primary SSID \"%s\": %s\n",
+                WIFI_SSID, primaryFound ? "FOUND" : "NOT FOUND");
+  if (hasFallbackWifi()) {
+    Serial.printf("[WiFi] Fallback SSID \"%s\": %s\n",
+                  WIFI_SSID_FALLBACK, fallbackFound ? "FOUND" : "NOT FOUND");
   }
 }
 
-// Issue a single connection attempt. The caller guarantees the driver is idle
-// (auto-reconnect is off, so a concluded attempt leaves the driver idle).
-// We do NOT call WiFi.disconnect() here: that would fire an async DISCONNECTED
-// event and could race the new attempt. Instead the state machine only reaches
-// this point after a DISCONNECTED event or a timeout that already stopped it.
 static void wifiBeginAttempt() {
   wifiGotIp = false;
   wifiDisconnected = false;
   wifiStaStarted = false;
   wifiLastReason = 0;
-  Serial.println("Starting Wi-Fi connection attempt...");
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  applyIpConfigForActiveWifi();
+
+  const char* ssid = getActiveWifiSsid();
+  const char* pass = getActiveWifiPassword();
+  Serial.printf("Starting Wi-Fi attempt to \"%s\"...\n", ssid);
+
+  WiFi.begin(ssid, pass);
   wifiState = WIFI_STATE_CONNECTING;
   wifiAttemptStart = millis();
 }
 
-// Non-blocking, event-driven Wi-Fi state machine. Call every loop iteration.
 static void maintainWiFi() {
   switch (wifiState) {
     case WIFI_STATE_CONNECTING:
       if (wifiGotIp) {
         wifiState = WIFI_STATE_CONNECTED;
         wifiConnected = true;
+        wifiFailedAttempts = 0;
         Serial.println("Wi-Fi connected.");
         Serial.print("ESP32 IP: ");
         Serial.println(WiFi.localIP());
         Serial.print("Gateway:  ");
         Serial.println(WiFi.gatewayIP());
       } else if (wifiDisconnected) {
-        // The attempt concluded (auto-reconnect off => driver is now idle).
         wifiDisconnected = false;
+        wifiConnected = false;
+        wifiFailedAttempts++;
+        if (wifiFailedAttempts >= 2) {
+          switchWifiNetwork();
+          wifiFailedAttempts = 0;
+        }
         wifiState = WIFI_STATE_FAILED;
         wifiRetryAt = millis() + WIFI_RETRY_INTERVAL_MS;
-        if (wifiLastReason == 8 || wifiLastReason == 15 || wifiLastReason == 201) {
-          Serial.println("Wi-Fi: access point not found. Check the SSID and use a 2.4 GHz network (ESP32-S3 has no 5 GHz radio).");
-        } else if (wifiLastReason == 9 || wifiLastReason == 202) {
-          Serial.println("Wi-Fi: authentication failed. Check the Wi-Fi password.");
-        } else if (wifiLastReason == 11 || wifiLastReason == 204) {
-          Serial.println("Wi-Fi: handshake timeout. Check signal strength / router load.");
-        }
       } else if (millis() - wifiAttemptStart >= WIFI_CONNECT_TIMEOUT_MS) {
-        // No event within the timeout: force the driver to stop, then retry later.
         Serial.println("Wi-Fi connection timeout; stopping driver.");
         WiFi.disconnect();
+        wifiConnected = false;
+        wifiFailedAttempts++;
+        if (wifiFailedAttempts >= 2) {
+          switchWifiNetwork();
+          wifiFailedAttempts = 0;
+        }
         wifiState = WIFI_STATE_FAILED;
         wifiRetryAt = millis() + WIFI_RETRY_INTERVAL_MS;
       }
-      // still connecting and no event yet -> stay non-blocking
       break;
 
     case WIFI_STATE_FAILED:
@@ -506,7 +686,6 @@ static void maintainWiFi() {
       break;
 
     case WIFI_STATE_CONNECTED:
-      // A DISCONNECTED event clears wifiConnected; react to the drop here.
       if (!wifiConnected) {
         serverReachable = false;
         serverAuthFailed = false;
@@ -522,14 +701,18 @@ static void maintainWiFi() {
   }
 }
 
+static String buildApiUrl(const char* endpoint) {
+  return "http://" + String(getActiveDjangoHost()) + ":" + String(DJANGO_PORT) +
+         String(API_BASE_PATH) + String(endpoint);
+}
+
 // Returns: 0 = ok/reachable, 1 = timeout/refused, 2 = auth failed, 3 = server error
 static int pollDeviceStatus(int& outCaptureCount, int& outPendingAgeSeconds) {
   if (!wifiConnected) return 1;
 
   HTTPClient http;
-  String url = "http://" + String(DJANGO_HOST) + ":" + String(DJANGO_PORT) +
-               String(API_BASE_PATH) + "/device/status/";
-  http.begin(url);
+  String url = buildApiUrl("/device/status/");
+  if (!http.begin(url)) return 1;
   http.addHeader("Authorization", String("Token ") + DEVICE_TOKEN);
   http.setConnectTimeout(2000);
   http.setTimeout(2500);
@@ -539,7 +722,7 @@ static int pollDeviceStatus(int& outCaptureCount, int& outPendingAgeSeconds) {
   http.end();
 
   if (statusCode <= 0) {
-    return 1; // timeout / refused
+    return 1;
   }
 
   serverReachable = true;
@@ -557,7 +740,6 @@ static int pollDeviceStatus(int& outCaptureCount, int& outPendingAgeSeconds) {
   outCaptureCount = 0;
   outPendingAgeSeconds = -1;
 
-  // Reset per-poll unresolved info; repopulated from the response below.
   captureCommandUnresolved = false;
   captureCommandUnresolvedKnown = false;
   captureCommandUnresolvedPending = false;
@@ -592,19 +774,17 @@ static int pollDeviceStatus(int& outCaptureCount, int& outPendingAgeSeconds) {
     }
   }
 
-  // Unresolved-command flag + status (additive fields; absent on old backend).
-  // Parse the boolean value positionally (tolerant of optional whitespace)
-  // so a completed command (unresolved_command:false) is recognised reliably.
   int ucIdx = response.indexOf("\"unresolved_command\":");
   if (ucIdx >= 0) {
     captureCommandUnresolvedKnown = true;
-    int v = ucIdx + 20;  // length of "\"unresolved_command\":"
+    int v = ucIdx + 21;
     while (v < (int)response.length() && response[v] == ' ') v++;
     captureCommandUnresolved = (v < (int)response.length() && response[v] == 't');
   }
+
   int usIdx = response.indexOf("\"unresolved_command_status\":");
   if (usIdx >= 0) {
-    int v = usIdx + 28;  // length of "\"unresolved_command_status\":"
+    int v = usIdx + 28;
     while (v < (int)response.length() && response[v] == ' ') v++;
     captureCommandUnresolvedPending =
         (v < (int)response.length() && response[v] == '"' &&
@@ -619,9 +799,8 @@ static void pollProcessingStatus(String& outStageDetail, String& outErrorSummary
   if (!wifiConnected) return;
 
   HTTPClient http;
-  String url = "http://" + String(DJANGO_HOST) + ":" + String(DJANGO_PORT) +
-               String(API_BASE_PATH) + "/device/processing-status/";
-  http.begin(url);
+  String url = buildApiUrl("/device/processing-status/");
+  if (!http.begin(url)) return;
   http.addHeader("Authorization", String("Token ") + DEVICE_TOKEN);
   http.setConnectTimeout(2000);
   http.setTimeout(2500);
@@ -635,18 +814,18 @@ static void pollProcessingStatus(String& outStageDetail, String& outErrorSummary
   int sdIdx = response.indexOf("\"stage_detail\":");
   if (sdIdx >= 0) {
     int q1 = response.indexOf('"', sdIdx + 15);
-    int q2 = response.indexOf('"', q1 + 1);
-    if (q1 >= 0 && q2 > q1) {
-      outStageDetail = response.substring(q1 + 1, q2);
+    if (q1 >= 0) {
+      int q2 = response.indexOf('"', q1 + 1);
+      if (q2 > q1) outStageDetail = response.substring(q1 + 1, q2);
     }
   }
 
   int esIdx = response.indexOf("\"error_summary\":");
   if (esIdx >= 0) {
     int q1 = response.indexOf('"', esIdx + 16);
-    int q2 = response.indexOf('"', q1 + 1);
-    if (q1 >= 0 && q2 > q1) {
-      outErrorSummary = response.substring(q1 + 1, q2);
+    if (q1 >= 0) {
+      int q2 = response.indexOf('"', q1 + 1);
+      if (q2 > q1) outErrorSummary = response.substring(q1 + 1, q2);
     }
   }
 
@@ -668,12 +847,11 @@ static void sendCaptureRequest() {
   if (!wifiConnected || !serverReachable) return;
 
   HTTPClient http;
-  String url = "http://" + String(DJANGO_HOST) + ":" + String(DJANGO_PORT) +
-               String(API_BASE_PATH) + "/device/capture-request/";
-  http.begin(url);
+  String url = buildApiUrl("/device/capture-request/");
+  if (!http.begin(url)) return;
   http.addHeader("Authorization", String("Token ") + DEVICE_TOKEN);
 
-  Serial.println("POST /api/device/capture-request/");
+  Serial.printf("POST %s\n", url.c_str());
   int statusCode = http.POST(String(""));
   Serial.printf("Capture request HTTP status: %d\n", statusCode);
 
@@ -682,8 +860,6 @@ static void sendCaptureRequest() {
     currentScreen = SCREEN_CAPTURE_SENT;
     captureCommandPending = true;
   } else if (statusCode == 200) {
-    // A command is already unresolved (pending or processing). This is a
-    // valid in-progress response, NOT a failure: keep waiting for it.
     Serial.println("Capture already in progress; waiting for it to finish.");
     currentScreen = SCREEN_CAPTURE_SENT;
     captureCommandPending = true;
@@ -705,12 +881,11 @@ static void sendEndSession() {
   if (!wifiConnected || !serverReachable) return;
 
   HTTPClient http;
-  String url = "http://" + String(DJANGO_HOST) + ":" + String(DJANGO_PORT) +
-               String(API_BASE_PATH) + "/device/end-session/";
-  http.begin(url);
+  String url = buildApiUrl("/device/end-session/");
+  if (!http.begin(url)) return;
   http.addHeader("Authorization", String("Token ") + DEVICE_TOKEN);
 
-  Serial.println("POST /api/device/end-session/");
+  Serial.printf("POST %s\n", url.c_str());
   int statusCode = http.POST(String(""));
   Serial.printf("End-session HTTP status: %d\n", statusCode);
 
@@ -734,12 +909,11 @@ static void sendRetryProcessing() {
   if (!wifiConnected || !serverReachable) return;
 
   HTTPClient http;
-  String url = "http://" + String(DJANGO_HOST) + ":" + String(DJANGO_PORT) +
-               String(API_BASE_PATH) + "/device/retry-processing/";
-  http.begin(url);
+  String url = buildApiUrl("/device/retry-processing/");
+  if (!http.begin(url)) return;
   http.addHeader("Authorization", String("Token ") + DEVICE_TOKEN);
 
-  Serial.println("POST /api/device/retry-processing/");
+  Serial.printf("POST %s\n", url.c_str());
   int statusCode = http.POST(String(""));
   Serial.printf("Retry processing HTTP status: %d\n", statusCode);
 
@@ -772,37 +946,18 @@ void setup() {
   tft.setRotation(1);
   drawDashboardStatic();
   lcdInitialized = true;
+  syncDashboardFromState();
+  updateDashboard();
 
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   Serial.println("Physical button enabled on GPIO2.");
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
-  // One attempt per begin(): the state machine owns all retries. This stops
-  // the driver from auto-reconnecting in the background (which is what left
-  // it in CONNECTING and caused "sta is connecting, return error").
   WiFi.setAutoReconnect(false);
-  // Register event callbacks for connect/disconnect reason logging.
   WiFi.onEvent(onWifiEvent);
 
-  // Configure the static IP BEFORE the first connection attempt.
-  // 192.168.0.103 is the ESP32's own address; DJANGO_HOST (in secrets.h)
-  // is 192.168.0.112, the actual IP of the laptop running the Django backend.
-  IPAddress local_IP(192, 168, 0, 103);
-  IPAddress gateway(192, 168, 0, 1);
-  IPAddress subnet(255, 255, 255, 0);
-  IPAddress primaryDNS(192, 168, 0, 1);
-  if (WiFi.config(local_IP, gateway, subnet, primaryDNS)) {
-    Serial.println("Static IP configured: 192.168.0.103 (gateway 192.168.0.1).");
-  } else {
-    Serial.println("ERROR: Static IP configuration failed.");
-  }
-
-  // One-shot 2.4 GHz scan for diagnostics (before connecting; not repeated
-  // while a connection attempt is active).
   scanWifiNetworks();
-
-  // Kick off the first connection attempt (non-blocking state machine).
   wifiBeginAttempt();
 
   Serial.println("Firmware setup completed.");
@@ -815,29 +970,23 @@ void setup() {
 void loop() {
   maintainWiFi();
 
-  // Transition out of NO_WIFI/BOOT when Wi-Fi connects
   if (wifiConnected &&
       (currentScreen == SCREEN_NO_WIFI || currentScreen == SCREEN_BOOT)) {
     currentScreen = SCREEN_READY;
   }
 
   if (!wifiConnected) {
-    if (currentScreen != SCREEN_NO_WIFI) {
-      currentScreen = SCREEN_NO_WIFI;
+    currentScreen = SCREEN_NO_WIFI;
+    syncDashboardFromState();
+    if (millis() - lastLcdUpdate >= LCD_UPDATE_INTERVAL_MS) {
+      lastLcdUpdate = millis();
+      updateDashboard();
     }
-    dashWifiStatus = "Disconnected";
-    dashServerStatus = "Offline";
-    dashDeviceState = "No Wi-Fi";
-    dashMainMessage = "NO WI-FI";
-    dashMainSubMessage = "Searching network";
-    updateDashboard();
     delay(5);
     return;
   }
 
-  // --- Button handling FIRST (non-blocking, before any blocking HTTP call) ---
-  // This ensures short button presses are never missed, even when an HTTP
-  // request below blocks for up to 2 seconds waiting for a timeout.
+  // --- Button handling FIRST (non-blocking) ---
   bool rawState = digitalRead(BUTTON_PIN);
 
   if (rawState != lastRawButtonState) {
@@ -857,18 +1006,15 @@ void loop() {
         if (!longPressHandled) {
           unsigned long pressDuration = millis() - pressStartTime;
           if (pressDuration < LONG_PRESS_MS) {
-            if (currentScreen == SCREEN_READY || currentScreen == SCREEN_NO_BROWSER ||
-                currentScreen == SCREEN_CAPTURE_SENT) {
-              // In CAPTURE_SENT a short press re-sends the request: the
-              // backend answers 200 if a command is still unresolved (stay in
-              // CAPTURE_SENT) or 201 once the previous one completed (start a
-              // new capture). This lets the user recover and take the next
-              // capture without being permanently stuck.
-              if (currentScreen == SCREEN_CAPTURE_SENT || !captureCommandPending) {
-                sendCaptureRequest();
+            if (!processingLock) {
+              if (currentScreen == SCREEN_READY || currentScreen == SCREEN_NO_BROWSER ||
+                  currentScreen == SCREEN_CAPTURE_SENT) {
+                if (currentScreen == SCREEN_CAPTURE_SENT || !captureCommandPending) {
+                  sendCaptureRequest();
+                }
+              } else if (currentScreen == SCREEN_NO_SESSION) {
+                lastStatusPoll = 0;
               }
-            } else if (currentScreen == SCREEN_NO_SESSION) {
-              lastStatusPoll = 0;  // force immediate re-poll on next loop
             }
           }
         }
@@ -877,22 +1023,23 @@ void loop() {
     }
   }
 
-  // Long press detection (before HTTP polling so it's not delayed by timeouts)
+  // Long press detection
   if (stableButtonState == LOW && !longPressHandled &&
       millis() - pressStartTime >= LONG_PRESS_MS) {
     longPressHandled = true;
 
-    if (currentScreen == SCREEN_READY || currentScreen == SCREEN_CAPTURE_SENT ||
-        currentScreen == SCREEN_NO_BROWSER) {
-      Serial.println("Long press detected - ending session.");
-      sendEndSession();
-    } else if (currentScreen == SCREEN_FAILED) {
-      Serial.println("Long press detected - retry processing.");
-      sendRetryProcessing();
+    if (!processingLock) {
+      if (currentScreen == SCREEN_READY || currentScreen == SCREEN_CAPTURE_SENT ||
+          currentScreen == SCREEN_NO_BROWSER) {
+        Serial.println("Long press detected - ending session.");
+        sendEndSession();
+      } else if (currentScreen == SCREEN_FAILED) {
+        Serial.println("Long press detected - retry processing.");
+        sendRetryProcessing();
+      }
     }
   }
 
-  // Processing lock releases on FAILED or DONE
   if (processingLock && (currentScreen == SCREEN_FAILED || currentScreen == SCREEN_DONE)) {
     processingLock = false;
   }
@@ -904,14 +1051,12 @@ void loop() {
 
     if (statusResult == 1) {
       serverFailureCount++;
-      // Require several consecutive failures before declaring the server
-      // offline, so a single temporary network/timeout blip does not flip
-      // the LCD to SERVER OFFLINE.
       if (serverFailureCount >= 3) {
         serverReachable = false;
         if (currentScreen != SCREEN_SERVER_OFFLINE) {
           currentScreen = SCREEN_SERVER_OFFLINE;
         }
+        switchDjangoHost();
       }
     } else if (statusResult == 2) {
       serverAuthFailed = true;
@@ -928,158 +1073,37 @@ void loop() {
       serverReachable = true;
       serverAuthFailed = false;
 
-      // Recovery transition: when the server becomes reachable again,
-      // exit any error screen state back to READY so the dashboard refreshes.
-      if (currentScreen == SCREEN_SERVER_OFFLINE ||
-          currentScreen == SCREEN_AUTH_FAILED ||
-          currentScreen == SCREEN_SERVER_ERROR) {
-        currentScreen = SCREEN_READY;
-      }
-
-      // Transition out of CAPTURE_SENT only when the backend confirms that
-      // NO capture command remains unresolved (pending OR processing).
-      // Prefer the explicit 'unresolved_command' flag; fall back to the age
-      // heuristic (age < 0 means no unresolved command) for old backends.
-      bool unresolved = captureCommandUnresolvedKnown
-                            ? captureCommandUnresolved
-                            : (pendingCommandAgeSeconds >= 0);
-      if (captureCommandPending && !unresolved) {
+      if (captureCommandUnresolvedKnown && !captureCommandUnresolved) {
         captureCommandPending = false;
         if (currentScreen == SCREEN_CAPTURE_SENT) {
           currentScreen = SCREEN_READY;
         }
-      }
-
-      // NO_BROWSER only when the unresolved command is still 'pending'
-      // (unclaimed) and older than 15s (the frontend polls every 5s, so this
-      // allows a few poll cycles). A 'processing' command means a browser tab
-      // has already claimed it, so it is not "no browser".
-      if (captureCommandUnresolvedPending && pendingCommandAgeSeconds > 15) {
-        if (currentScreen != SCREEN_NO_BROWSER) {
-          currentScreen = SCREEN_NO_BROWSER;
+      } else if (captureCommandUnresolved) {
+        captureCommandPending = true;
+        if (currentScreen == SCREEN_READY) {
+          currentScreen = SCREEN_CAPTURE_SENT;
         }
       }
-    }
-  }
 
-  // --- Periodic processing status polling (every 2s during processing) ---
-  if (currentScreen == SCREEN_PROCESSING || currentScreen == SCREEN_DONE ||
-      currentScreen == SCREEN_FAILED || currentScreen == SCREEN_RETRYING) {
-    if (millis() - lastProcessingPoll >= PROCESSING_POLL_INTERVAL_MS) {
-      lastProcessingPoll = millis();
-      String stageDetail = "";
-      String errorSummary = "";
-      int progress = -1;
-      pollProcessingStatus(stageDetail, errorSummary, progress);
-
-      if (progress >= 0) {
-        lastProgress = progress;
-      }
-      if (stageDetail.length() > 0) {
-        stageDetail.toCharArray(lastDetail, sizeof(lastDetail));
-      }
-      if (errorSummary.length() > 0) {
-        if (errorSummary.length() > 60) errorSummary = errorSummary.substring(0, 60);
-        errorSummary.toCharArray(lastDetail, sizeof(lastDetail));
-      }
-
-      if (currentScreen == SCREEN_PROCESSING && lastProgress >= 100) {
-        currentScreen = SCREEN_DONE;
-        processingLock = false;
-      } else if (currentScreen == SCREEN_RETRYING && lastProgress > 0) {
-        currentScreen = SCREEN_PROCESSING;
+      if (currentScreen == SCREEN_SERVER_OFFLINE ||
+          currentScreen == SCREEN_SERVER_ERROR ||
+          currentScreen == SCREEN_AUTH_FAILED) {
+        currentScreen = captureCommandPending ? SCREEN_CAPTURE_SENT : SCREEN_READY;
       }
     }
   }
 
-  // Map screen state to dashboard values for persistent display
-  switch (currentScreen) {
-    case SCREEN_BOOT:
-      dashWifiStatus = "Disconnected";
-      dashServerStatus = "Offline";
-      dashSessionStatus = "Idle";
-      dashDeviceState = "Booting";
-      dashMainMessage = "SMARTBOARD";
-      dashMainSubMessage = "Connecting...";
-      break;
-    case SCREEN_READY:
-      dashWifiStatus = "Connected";
-      dashServerStatus = "Online";
-      dashSessionStatus = "Armed";
-      dashDeviceState = "Ready";
-      dashMainMessage = "READY";
-      dashMainSubMessage = "Press: capture | Hold: end";
-      break;
-    case SCREEN_CAPTURE_SENT:
-      dashDeviceState = "Capturing";
-      dashMainMessage = "CAPTURE SENT";
-      dashMainSubMessage = "Waiting for browser...";
-      break;
-    case SCREEN_ENDING:
-      dashDeviceState = "Ending";
-      dashMainMessage = "ENDING SESSION";
-      dashMainSubMessage = "Please wait";
-      break;
-    case SCREEN_PROCESSING:
-      dashDeviceState = "Processing";
-      dashMainMessage = "PROCESSING";
-      dashMainSubMessage = lastProgress >= 0 ? String(lastProgress) + "%" : "";
-      break;
-    case SCREEN_DONE:
-      dashDeviceState = "Done";
-      dashMainMessage = "PDF READY";
-      dashMainSubMessage = "Start next on website";
-      break;
-    case SCREEN_FAILED:
-      dashDeviceState = "Failed";
-      dashMainMessage = "FAILED";
-      dashMainSubMessage = lastDetail;
-      break;
-    case SCREEN_RETRYING:
-      dashDeviceState = "Retrying";
-      dashMainMessage = "RETRYING";
-      dashMainSubMessage = "Please wait";
-      break;
-    case SCREEN_NO_WIFI:
-      dashWifiStatus = "Disconnected";
-      dashServerStatus = "Offline";
-      dashDeviceState = "No Wi-Fi";
-      dashMainMessage = "NO WI-FI";
-      dashMainSubMessage = "Searching network";
-      break;
-    case SCREEN_SERVER_OFFLINE:
-      dashServerStatus = "Offline";
-      dashDeviceState = "Server Offline";
-      dashMainMessage = "SERVER OFFLINE";
-      dashMainSubMessage = "Check PC and Django";
-      break;
-    case SCREEN_SERVER_ERROR:
-      dashServerStatus = "Error";
-      dashDeviceState = "Server Error";
-      dashMainMessage = "SERVER ERROR";
-      dashMainSubMessage = "Check Django logs";
-      break;
-    case SCREEN_AUTH_FAILED:
-      dashServerStatus = "Auth Failed";
-      dashDeviceState = "Auth Failed";
-      dashMainMessage = "AUTH FAILED";
-      dashMainSubMessage = "Reflash firmware";
-      break;
-    case SCREEN_NO_SESSION:
-      dashSessionStatus = "No Session";
-      dashDeviceState = "No Session";
-      dashMainMessage = "NO SESSION";
-      dashMainSubMessage = "Press to retry";
-      break;
-    case SCREEN_NO_BROWSER:
-      dashSessionStatus = "No Browser";
-      dashDeviceState = "No Browser";
-      dashMainMessage = "NO BROWSER";
-      dashMainSubMessage = "Press: capture again";
-      break;
+  // --- Periodic processing status polling when ending/processing/retrying ---
+  if ((currentScreen == SCREEN_ENDING || currentScreen == SCREEN_PROCESSING ||
+       currentScreen == SCREEN_RETRYING) &&
+      (millis() - lastProcessingPoll >= PROCESSING_POLL_INTERVAL_MS)) {
+    lastProcessingPoll = millis();
+    pollProcessingStatus(lastStageDetail, lastErrorSummary, lastProgress);
   }
 
-  updateDashboard();
-
-  delay(5);
+  syncDashboardFromState();
+  if (millis() - lastLcdUpdate >= LCD_UPDATE_INTERVAL_MS) {
+    lastLcdUpdate = millis();
+    updateDashboard();
+  }
 }
