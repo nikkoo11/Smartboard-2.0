@@ -1,7 +1,8 @@
 from rest_framework import serializers
 from .models import (Course, CourseMeeting, LessonSession, Capture, PdfDocument,
                      CaptureCommand, Notification, SectionEnrollmentCode,
-                     StudentProfile, TeacherProfile, Course as CourseModel)
+                     StudentProfile, TeacherProfile, Course as CourseModel,
+                     SessionSetup)
 
 
 class CourseMeetingSerializer(serializers.ModelSerializer):
@@ -236,6 +237,33 @@ class CourseWithStudentsSerializer(serializers.ModelSerializer):
         return list(codes)
 
 
+class SessionSetupSerializer(serializers.ModelSerializer):
+    """Serializer for SessionSetup records."""
+    teacher = serializers.PrimaryKeyRelatedField(read_only=True)
+    validated_course = CourseMinimalSerializer(read_only=True)
+    validated_course_id = serializers.PrimaryKeyRelatedField(
+        queryset=CourseModel.objects.all(), write_only=True, source='validated_course', required=False, allow_null=True)
+
+    class Meta:
+        model = SessionSetup
+        fields = [
+            'id', 'teacher', 'image', 'cleaned_image',
+            'ocr_raw_text', 'extracted_course_code', 'extracted_lesson_title',
+            'validated_course', 'validated_course_id',
+            'lesson_title', 'status', 'error_message',
+            'session', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'teacher', 'validated_course', 'session', 'created_at', 'updated_at']
+
+    def validate(self, attrs):
+        # Validate that lesson_title is provided when confirming
+        if self.instance and self.instance.status == 'awaiting_confirmation':
+            lesson_title = attrs.get('lesson_title', self.instance.lesson_title)
+            if not lesson_title or not lesson_title.strip():
+                raise serializers.ValidationError({
+                    'lesson_title': 'Lesson title is required for confirmation.'
+                })
+        return attrs
 class StudentSectionInfoSerializer(serializers.ModelSerializer):
     """Student's own section information."""
     course = CourseMinimalSerializer(read_only=True)
