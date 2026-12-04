@@ -1,6 +1,7 @@
 ﻿import uuid
 from django.conf import settings
 from django.db import models
+from django.core.exceptions import ValidationError
 
 class Course(models.Model):
     code = models.CharField(max_length=50)
@@ -362,6 +363,68 @@ class TeacherProfile(models.Model):
 
     def is_approved(self):
         return self.approval_status == self.APPROVAL_APPROVED
+
+
+class TeacherCourseAssignment(models.Model):
+    """Explicit assignment of an approved teacher to a course.
+
+    Only admins can create/manage assignments. A teacher can only manage
+    courses for which they have an active assignment.
+    """
+    teacher = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='course_assignments',
+    )
+    course = models.ForeignKey(
+        'Course',
+        on_delete=models.CASCADE,
+        related_name='teacher_assignments',
+    )
+    assigned_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='assigned_teacher_courses',
+    )
+    assigned_at = models.DateTimeField(auto_now_add=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['teacher', 'course'],
+                name='unique_teacher_course_assignment',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['teacher', 'is_active']),
+            models.Index(fields=['course', 'is_active']),
+        ]
+
+    def __str__(self):
+        status = 'active' if self.is_active else 'inactive'
+        return f'{self.teacher.username} -> {self.course.code} ({status})'
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        # Ensure teacher has an approved TeacherProfile
+        if self.teacher_id:
+            try:
+                profile = self.teacher.teacher_profile
+                if not profile.is_approved():
+                    raise ValidationError(
+                        {'teacher': 'Only approved teachers can be assigned to courses.'}
+                    )
+            except TeacherProfile.DoesNotExist:
+                raise ValidationError(
+                    {'teacher': 'User must have a TeacherProfile to be assigned.'}
+                )
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
 
 
 class Notification(models.Model):

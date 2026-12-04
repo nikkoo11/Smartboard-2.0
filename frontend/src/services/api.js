@@ -157,6 +157,22 @@ export const api = {
   notificationUnreadCount: () => request('/notifications/unread-count/'),
   markNotificationRead: (id) => request(`/notifications/${id}/mark-read/`, { method: 'POST' }),
   markAllNotificationsRead: () => request('/notifications/mark-all-read/', { method: 'POST' }),
+
+  // Teacher courses (approved teachers)
+  teacherCourses: () => request('/teacher/courses/'),
+  teacherCourse: (id) => request(`/teacher/courses/${id}/`),
+  teacherCourseStudents: (id) => request(`/teacher/courses/${id}/students/`),
+
+  // Student section info (students only)
+  studentSection: () => request('/student/section/'),
+  studentClassmates: () => request('/student/section/classmates/'),
+
+  // Enrollment codes (approved teachers)
+  enrollmentCodes: (params = '') => request(`/enrollment-codes/${params}`),
+  createEnrollmentCode: (data) => request('/enrollment-codes/', { method: 'POST', body: data }),
+  enrollmentCode: (id) => request(`/enrollment-codes/${id}/`),
+  updateEnrollmentCode: (id, data) => request(`/enrollment-codes/${id}/`, { method: 'PATCH', body: data }),
+  deleteEnrollmentCode: (id) => request(`/enrollment-codes/${id}/`, { method: 'DELETE' }),
 }
 
 export { request }

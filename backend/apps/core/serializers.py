@@ -1,5 +1,7 @@
 from rest_framework import serializers
-from .models import Course, CourseMeeting, LessonSession, Capture, PdfDocument, CaptureCommand, Notification
+from .models import (Course, CourseMeeting, LessonSession, Capture, PdfDocument,
+                     CaptureCommand, Notification, SectionEnrollmentCode,
+                     StudentProfile, TeacherProfile, Course as CourseModel)
 
 
 class CourseMeetingSerializer(serializers.ModelSerializer):
@@ -134,3 +136,120 @@ class NotificationSerializer(serializers.ModelSerializer):
 
     def get_actor_username(self, obj):
         return obj.actor.username if obj.actor else None
+
+
+class CourseMinimalSerializer(serializers.ModelSerializer):
+    """Minimal course info for enrollment code responses."""
+    class Meta:
+        model = CourseModel
+        fields = ['id', 'code', 'name', 'section', 'year_level', 'schedule']
+
+
+class SectionEnrollmentCodeSerializer(serializers.ModelSerializer):
+    course = CourseMinimalSerializer(read_only=True)
+    course_id = serializers.PrimaryKeyRelatedField(
+        queryset=CourseModel.objects.all(), write_only=True, source='course')
+    teacher = serializers.PrimaryKeyRelatedField(read_only=True)
+
+    class Meta:
+        model = SectionEnrollmentCode
+        fields = [
+            'id', 'code', 'course', 'course_id', 'teacher',
+            'max_uses', 'use_count', 'expires_at',
+            'is_active', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'code', 'teacher', 'use_count', 'created_at', 'updated_at']
+
+    def validate_max_uses(self, value):
+        if value is not None and value <= 0:
+            raise serializers.ValidationError('Maximum uses must be greater than zero.')
+        return value
+
+    def validate(self, attrs):
+        # Validate expiration date is not in the past.
+        expires_at = attrs.get('expires_at')
+        if expires_at is not None:
+            from django.utils import timezone
+            if expires_at < timezone.now():
+                raise serializers.ValidationError({
+                    'expires_at': 'Expiration date cannot be in the past.'
+                })
+        # Prevent lowering max_uses below use_count on update.
+        instance = self.instance
+        new_max = attrs.get('max_uses')
+        if instance is not None and new_max is not None:
+            if new_max < instance.use_count:
+                raise serializers.ValidationError({
+                    'max_uses': (
+                        'Cannot set maximum uses below the current '
+                        f'use count ({instance.use_count}).'
+                    )
+                })
+        return attrs
+
+
+class StudentMinimalSerializer(serializers.ModelSerializer):
+    """Minimal student info for teacher views and classmate lists."""
+    user_id = serializers.IntegerField(source='user.id', read_only=True)
+    full_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = StudentProfile
+        fields = [
+            'user_id', 'full_name',
+            'student_id', 'program', 'year_level', 'section',
+        ]
+
+    def get_full_name(self, obj):
+        first = obj.user.first_name or ''
+        last = obj.user.last_name or ''
+        return (first + ' ' + last).strip() or obj.user.username
+
+
+class CourseWithStudentsSerializer(serializers.ModelSerializer):
+    """Course with enrolled students for teacher views."""
+    enrolled_students = StudentMinimalSerializer(many=True, read_only=True)
+    enrollment_count = serializers.SerializerMethodField()
+    active_enrollment_codes = serializers.SerializerMethodField()
+
+    class Meta:
+        model = CourseModel
+        fields = [
+            'id', 'code', 'name', 'year_level', 'section', 'schedule',
+            'enrolled_students', 'enrollment_count', 'active_enrollment_codes',
+        ]
+
+    def get_enrollment_count(self, obj):
+        return obj.enrolled_students.count()
+
+    def get_active_enrollment_codes(self, obj):
+        """Return active enrollment codes created by the requesting teacher for this course."""
+        request = self.context.get('request')
+        if not request or not request.user.is_authenticated:
+            return []
+        from .models import SectionEnrollmentCode
+        codes = SectionEnrollmentCode.objects.filter(
+            course=obj,
+            teacher=request.user,
+            is_active=True,
+        ).values('id', 'code', 'max_uses', 'use_count', 'expires_at')
+        return list(codes)
+
+
+class StudentSectionInfoSerializer(serializers.ModelSerializer):
+    """Student's own section information."""
+    course = CourseMinimalSerializer(read_only=True)
+    student = serializers.SerializerMethodField()
+    is_enrolled = serializers.SerializerMethodField()
+
+    class Meta:
+        model = StudentProfile
+        fields = [
+            'student', 'course', 'is_enrolled',
+        ]
+
+    def get_student(self, obj):
+        return StudentMinimalSerializer(obj, context=self.context).data
+
+    def get_is_enrolled(self, obj):
+        return obj.course is not None

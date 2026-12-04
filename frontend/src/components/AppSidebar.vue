@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   Monitor,
@@ -8,6 +8,7 @@ import {
   Menu,
   X,
   LogOut,
+  ChevronRight,
 } from 'lucide-vue-next'
 import { useAuth } from '../composables/useAuth.js'
 import { getSidebarMenu } from '../config/sidebarMenu.js'
@@ -56,6 +57,12 @@ watch(
 
 const menuItems = computed(() => getSidebarMenu(role.value))
 
+// Track expanded categories (by key)
+const expandedCategories = ref(new Set())
+
+// Track which category contains the active route (for auto-expand)
+const activeCategoryKey = ref(null)
+
 const roleLabel = computed(() => {
   if (role.value === 'admin') return 'Administrator'
   if (role.value === 'teacher') return 'Teacher'
@@ -72,24 +79,94 @@ const userInitial = computed(() => {
   return (displayName.value || '?').charAt(0).toUpperCase()
 })
 
-function isActive(item) {
+// Check if a leaf item is active
+function isItemActive(item) {
   if (!item.to) return false
   if (route.path === item.to) return true
   if (item.to === '/sessions' && route.path.startsWith('/sessions/')) return true
+  if (item.to === '/archive' && route.path.startsWith('/archive')) return true
+  if (item.to === '/capture' && route.path.startsWith('/capture')) return true
+  if (item.to === '/courses' && route.path.startsWith('/courses')) return true
+  if (item.to === '/student' && route.path.startsWith('/student')) return true
+  if (item.to === '/teacher' && route.path.startsWith('/teacher')) return true
+  if (item.to === '/admin' && route.path.startsWith('/admin')) return true
   return false
 }
 
-function handleAction(item) {
+// Recursively check if any descendant of a category is active
+function getActiveCategoryKey(items, parentKey = null) {
+  for (const item of items) {
+    if (item.children && item.children.length > 0) {
+      const foundInChildren = getActiveCategoryKey(item.children, item.key)
+      if (foundInChildren) {
+        return item.key
+      }
+    } else if (isItemActive(item)) {
+      return parentKey
+    }
+  }
+  return null
+}
+
+// Check if a category (or any descendant) is active
+function isCategoryActive(item) {
+  if (!item.children || item.children.length === 0) {
+    return isItemActive(item)
+  }
+  return item.children.some(child => isCategoryActive(child))
+}
+
+// Toggle category expansion (accordion: only one open at a time)
+function toggleCategory(categoryKey) {
+  if (expandedCategories.value.has(categoryKey)) {
+    expandedCategories.value.delete(categoryKey)
+  } else {
+    expandedCategories.value.clear()
+    expandedCategories.value.add(categoryKey)
+  }
+}
+
+// Handle leaf item click (route link or action)
+function handleLeafItem(item) {
   if (item.action === 'notifications') {
     emit('toggle-notifications')
     closeMobile()
   }
+  closeMobile()
 }
 
 function onLogout() {
   closeMobile()
   emit('logout')
 }
+
+// Auto-expand the category containing the active route on mount and route change
+function updateActiveCategory() {
+  const key = getActiveCategoryKey(menuItems.value)
+  activeCategoryKey.value = key
+  if (key && !expandedCategories.value.has(key)) {
+    expandedCategories.value.add(key)
+  }
+}
+
+onMounted(updateActiveCategory)
+
+watch(
+  () => route.fullPath,
+  () => {
+    updateActiveCategory()
+    mobileOpen.value = false
+  }
+)
+
+// Provide expandedCategories for recursive component
+import { provide } from 'vue'
+provide('expandedCategories', expandedCategories)
+provide('collapsed', collapsed)
+provide('unreadCount', computed(() => props.unreadCount))
+provide('emitLeafClick', handleLeafItem)
+provide('isItemActive', isItemActive)
+provide('isCategoryActive', isCategoryActive)
 </script>
 
 <template>
@@ -146,55 +223,11 @@ function onLogout() {
 
     <!-- Role-based navigation items -->
     <nav class="sb-nav">
-      <template v-for="item in menuItems" :key="item.key">
-        <!-- Existing route link -->
-        <router-link
-          v-if="item.to"
-          :to="item.to"
-          class="sb-item"
-          :class="{ 'sb-item--active': isActive(item) }"
-          :title="collapsed ? item.label : undefined"
-          @click="closeMobile"
-        >
-          <component :is="item.icon" :size="18" class="sb-item-icon" aria-hidden="true" />
-          <span v-show="!collapsed" class="sb-item-label">{{ item.label }}</span>
-        </router-link>
-
-        <!-- Action item (e.g. Notifications panel) -->
-        <button
-          v-else-if="item.action"
-          type="button"
-          class="sb-item sb-item--btn"
-          :title="collapsed ? item.label : undefined"
-          :aria-label="item.action === 'notifications' ? `Notifications (${unreadCount} unread)` : item.label"
-          @click="handleAction(item)"
-        >
-          <span class="sb-icon-wrap">
-            <component :is="item.icon" :size="18" class="sb-item-icon" aria-hidden="true" />
-            <span v-if="collapsed && item.action === 'notifications' && unreadCount > 0" class="sb-dot" />
-          </span>
-          <span v-show="!collapsed" class="sb-item-label">{{ item.label }}</span>
-          <span
-            v-if="!collapsed && item.action === 'notifications' && unreadCount > 0"
-            class="sb-badge"
-          >
-            {{ unreadCount }}
-          </span>
-        </button>
-
-        <!-- Missing route item (disabled, no invented route) -->
-        <button
-          v-else
-          type="button"
-          class="sb-item sb-item--disabled"
-          disabled
-          aria-disabled="true"
-          :title="`${item.label} (route not yet available)`"
-        >
-          <component :is="item.icon" :size="18" class="sb-item-icon" aria-hidden="true" />
-          <span v-show="!collapsed" class="sb-item-label">{{ item.label }}</span>
-        </button>
-      </template>
+      <MenuCategory
+        v-for="item in menuItems"
+        :key="item.key"
+        :item="item"
+      />
     </nav>
 
     <!-- Footer: User Profile & Separated Logout -->
@@ -333,6 +366,7 @@ function onLogout() {
   flex: 1;
 }
 
+/* Base item styles */
 .sb-item {
   display: flex;
   align-items: center;
@@ -420,6 +454,84 @@ function onLogout() {
   font-weight: 700;
   line-height: 1.3;
   flex-shrink: 0;
+}
+
+/* Category header (expandable) */
+.sb-category {
+  width: 100%;
+}
+
+.sb-category-header {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  width: 100%;
+  min-height: 40px;
+  padding: .5rem .75rem;
+  border-radius: .5rem;
+  border: none;
+  background: transparent;
+  color: #1e3a8a;
+  font-family: inherit;
+  font-size: .875rem;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease;
+}
+
+.sb-category-header:hover:not(:disabled) {
+  background: #eff6ff;
+  color: #1e3a8a;
+}
+
+.sb-category-header--active {
+  background: #1e3a8a;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.sb-sidebar--collapsed .sb-category-header {
+  justify-content: center;
+  padding: .5rem;
+}
+
+.sb-category-chevron {
+  margin-left: auto;
+  flex-shrink: 0;
+  transition: transform .2s ease;
+}
+
+.sb-category-chevron--expanded {
+  transform: rotate(90deg);
+}
+
+.sb-category-children {
+  overflow: hidden;
+  transition: max-height .25s ease, opacity .2s ease;
+}
+
+.sb-category-children--collapsed {
+  max-height: 0;
+  opacity: 0;
+  padding: 0;
+}
+
+.sb-category-children--expanded {
+  max-height: 500px; /* enough for all children */
+  opacity: 1;
+}
+
+.sb-category-children-inner {
+  display: flex;
+  flex-direction: column;
+  gap: .125rem;
+  padding-left: 2.5rem; /* indent for nested items */
+}
+
+.sb-sidebar--collapsed .sb-category-children-inner {
+  padding-left: 0;
 }
 
 /* Footer: User profile + Separated Logout */
@@ -559,3 +671,133 @@ function onLogout() {
   }
 }
 </style>
+
+<!-- Recursive MenuCategory Component -->
+<script>
+import { h, inject, computed } from 'vue'
+import { ChevronRight } from 'lucide-vue-next'
+
+export default {
+  name: 'MenuCategory',
+  props: {
+    item: { type: Object, required: true },
+  },
+  setup(props) {
+    const expandedCategories = inject('expandedCategories')
+    const collapsed = inject('collapsed')
+    const unreadCount = inject('unreadCount')
+    const emitLeafClick = inject('emitLeafClick')
+    const isItemActive = inject('isItemActive')
+    const isCategoryActive = inject('isCategoryActive')
+
+    const isExpanded = computed(() => expandedCategories.value.has(props.item.key))
+    const active = computed(() => isCategoryActive(props.item))
+
+    function renderItem(item) {
+      const hasChildren = item.children && item.children.length > 0
+      const itemActive = hasChildren ? active.value : isItemActive(item)
+
+      if (hasChildren) {
+        // Category with children
+        return h('div', { class: 'sb-category' }, [
+          h(
+            'button',
+            {
+              type: 'button',
+              class: ['sb-category-header', itemActive && 'sb-category-header--active'],
+              onClick: () => {
+                if (expandedCategories.value.has(item.key)) {
+                  expandedCategories.value.delete(item.key)
+                } else {
+                  expandedCategories.value.clear()
+                  expandedCategories.value.add(item.key)
+                }
+              },
+              'aria-expanded': isExpanded.value,
+              title: collapsed.value ? item.label : undefined,
+            },
+            [
+              h(item.icon, { size: 18, class: 'sb-item-icon', 'aria-hidden': 'true' }),
+              h('span', { class: 'sb-item-label', style: { display: collapsed.value ? 'none' : 'block' } }, item.label),
+              h(ChevronRight, {
+                size: 16,
+                class: ['sb-category-chevron', isExpanded.value && 'sb-category-chevron--expanded'],
+                'aria-hidden': 'true',
+              }),
+            ]
+          ),
+          h(
+            'div',
+            {
+              class: [
+                'sb-category-children',
+                isExpanded.value ? 'sb-category-children--expanded' : 'sb-category-children--collapsed',
+              ],
+            },
+            [
+              h('div', { class: 'sb-category-children-inner' }, item.children.map(renderItem)),
+            ]
+          ),
+        ])
+      } else {
+        // Leaf item (link, action, or disabled)
+        if (item.to) {
+          return h(
+            'router-link',
+            {
+              to: item.to,
+              class: ['sb-item', itemActive && 'sb-item--active'],
+              title: collapsed.value ? item.label : undefined,
+              onClick: () => emitLeafClick(item),
+            },
+            [
+              h(item.icon, { size: 18, class: 'sb-item-icon', 'aria-hidden': 'true' }),
+              h('span', { class: 'sb-item-label', style: { display: collapsed.value ? 'none' : 'block' } }, item.label),
+            ]
+          )
+        } else if (item.action) {
+          return h(
+            'button',
+            {
+              type: 'button',
+              class: 'sb-item sb-item--btn',
+              title: collapsed.value ? item.label : undefined,
+              'aria-label': item.action === 'notifications' ? `Notifications (${unreadCount.value} unread)` : item.label,
+              onClick: () => emitLeafClick(item),
+            },
+            [
+              h('span', { class: 'sb-icon-wrap' }, [
+                h(item.icon, { size: 18, class: 'sb-item-icon', 'aria-hidden': 'true' }),
+                collapsed.value && item.action === 'notifications' && unreadCount.value > 0
+                  ? h('span', { class: 'sb-dot' })
+                  : null,
+              ]),
+              h('span', { class: 'sb-item-label', style: { display: collapsed.value ? 'none' : 'block' } }, item.label),
+              !collapsed.value && item.action === 'notifications' && unreadCount.value > 0
+                ? h('span', { class: 'sb-badge' }, unreadCount.value)
+                : null,
+            ]
+          )
+        } else {
+          return h(
+            'button',
+            {
+              type: 'button',
+              class: 'sb-item sb-item--disabled',
+              disabled: true,
+              'aria-disabled': 'true',
+              title: `${item.label} (route not yet available)`,
+            },
+            [
+              h(item.icon, { size: 18, class: 'sb-item-icon', 'aria-hidden': 'true' }),
+              h('span', { class: 'sb-item-label', style: { display: collapsed.value ? 'none' : 'block' } }, item.label),
+            ]
+          )
+        }
+      }
+    }
+
+    return () => renderItem(props.item)
+  },
+}
+</script>

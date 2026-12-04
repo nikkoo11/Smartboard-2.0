@@ -18,6 +18,11 @@ import PendingTeacher from '../views/PendingTeacher.vue'
 import RejectedTeacher from '../views/RejectedTeacher.vue'
 import Settings from '../views/Settings.vue'
 import HelpSupport from '../views/HelpSupport.vue'
+import MyCourses from '../views/MyCourses.vue'
+import MySections from '../views/MySections.vue'
+import StudentEnrollment from '../views/StudentEnrollment.vue'
+import SectionInformation from '../views/SectionInformation.vue'
+import Classmates from '../views/Classmates.vue'
 import { useAuth } from '../composables/useAuth.js'
 
 // meta.roles lists who may open a page. A page without meta.roles is open to
@@ -45,6 +50,13 @@ const routes = [
   { path: '/help', component: HelpSupport },
   { path: '/pending-approval', component: PendingTeacher },
   { path: '/application-rejected', component: RejectedTeacher },
+  // Teacher pages
+  { path: '/teacher/courses', component: MyCourses, meta: { roles: ['teacher'] } },
+  { path: '/teacher/courses/:id', component: MySections, meta: { roles: ['teacher'] } },
+  { path: '/teacher/enrollment', component: StudentEnrollment, meta: { roles: ['teacher'] } },
+  // Student pages
+  { path: '/student/section', component: SectionInformation, meta: { roles: ['student'] } },
+  { path: '/student/classmates', component: Classmates, meta: { roles: ['student'] } },
 ]
 
 const router = createRouter({ history: createWebHistory(), routes })

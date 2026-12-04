@@ -2,7 +2,7 @@ from rest_framework import viewsets, filters, status, mixins
 from rest_framework.decorators import action, api_view, permission_classes, parser_classes, throttle_classes
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated, BasePermission
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.throttling import AnonRateThrottle
 from .throttling import (
@@ -34,7 +34,10 @@ import time
 import cv2
 from .models import Course, CourseMeeting, LessonSession, Capture, PdfDocument, CameraState, CaptureCommand, ProcessingTask, StudentProfile, TeacherProfile, Notification, SectionEnrollmentCode
 from .serializers import (CourseSerializer, CourseMeetingSerializer, LessonSessionSerializer,
-                          CaptureSerializer, PdfDocumentSerializer, NotificationSerializer)
+                          CaptureSerializer, PdfDocumentSerializer, NotificationSerializer,
+                          SectionEnrollmentCodeSerializer, CourseMinimalSerializer,
+                          StudentMinimalSerializer, CourseWithStudentsSerializer,
+                          StudentSectionInfoSerializer)
 from .pdf_service import build_session_pdf, build_capture_pdf
 from .ocr_service import run_ocr, run_gemini_ocr, _sanitize_error
 from .cleaning_service import clean_for_ocr, clean_board_image, find_text_region
@@ -42,7 +45,7 @@ from .processing_service import process_session_automatically, retry_session_pro
 from .tasks import enqueue_process_session, enqueue_retry_session
 from rest_framework.exceptions import PermissionDenied
 from .permissions import (IsAdminRole, IsAdminOrReadOnly, IsAdminOrTeacherRole,
-                          OwnedQuerysetMixin, can_access_session, role_of, is_admin, is_student)
+                          OwnedQuerysetMixin, can_access_session, role_of, is_admin, is_student, IsTeacherRole)
 
 logger = logging.getLogger(__name__)
 
@@ -170,9 +173,21 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
     serializer_class = LessonSessionSerializer
     permission_classes = [IsAuthenticated]
     owner_lookup = 'owner'
- 
+  
+    def _check_course_assignment(self, user, course):
+        """Verify user has an active TeacherCourseAssignment for the course."""
+        if is_admin(user):
+            return True
+        from .models import TeacherCourseAssignment
+        return TeacherCourseAssignment.objects.filter(
+            teacher=user, course=course, is_active=True
+        ).exists()
+
     def perform_create(self, serializer):
         # The owner is always the logged-in user, never a value from the browser.
+        course = serializer.validated_data.get('course')
+        if course and not self._check_course_assignment(self.request.user, course):
+            raise PermissionDenied('You are not assigned to this course.')
         serializer.save(owner=self.request.user)
     filter_backends = [filters.SearchFilter, DjangoFilterBackend]
     search_fields = ['title', 'notes']
@@ -181,7 +196,7 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
     @action(detail=False, methods=['post'], url_path='start-now')
     def start_now(self, request):
         """Create (or resume) today's session for the class that is scheduled now.
- 
+
         - Optional body: {"course": <id>} to choose a course by hand.
         - Without a course, the weekly meetings (CourseMeeting) are checked.
         - A meeting counts as "now" from 15 minutes before it starts until it ends.
@@ -195,7 +210,7 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
         if timezone.is_aware(now):
             now = timezone.localtime(now)
         today = now.date()
- 
+
         course_id = request.data.get('course')
         if course_id:
             try:
@@ -221,7 +236,12 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
                                 for c in courses.values()],
                 }, status=status.HTTP_409_CONFLICT)
             course = list(courses.values())[0]
- 
+
+        # Check course assignment
+        if not self._check_course_assignment(request.user, course):
+            return Response({'detail': 'You are not assigned to this course.'},
+                            status=status.HTTP_403_FORBIDDEN)
+
         existing = LessonSession.objects.filter(
             course=course, status__in=LessonSession.OPEN_STATUSES
         ).order_by('-date', '-created_at').first()
@@ -238,7 +258,7 @@ class LessonSessionViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
                           % (existing.title, existing.date),
                 'open_session': existing.id,
             }, status=status.HTTP_409_CONFLICT)
- 
+
         session = LessonSession.objects.create(
             course=course,
             title='%s - %s' % (course.code, now.strftime('%a %b %d')),
@@ -784,6 +804,181 @@ class PdfDocumentViewSet(OwnedQuerysetMixin, mixins.ListModelMixin, mixins.Retri
         disposition = 'attachment' if as_attachment else 'inline'
         response['Content-Disposition'] = '%s; filename="%s"' % (disposition, filename)
         return response
+
+
+# ------------------------------------------------------------ teacher enrollment codes
+
+
+class EnrollmentCodeViewSet(OwnedQuerysetMixin, viewsets.ModelViewSet):
+    """Teacher enrollment code management.
+
+    Endpoints (all under /api/enrollment-codes/, approved teachers only):
+        GET    /api/enrollment-codes/                    list my codes
+        POST   /api/enrollment-codes/                    create a code
+        GET    /api/enrollment-codes/<id>/               retrieve one code
+        PATCH  /api/enrollment-codes/<id>/               update permitted fields or deactivate
+        DELETE /api/enrollment-codes/<id>/               deactivate (soft delete, preserve history)
+
+    Rules:
+    - Only approved teachers may use these endpoints.
+    - Teachers can create codes ONLY for courses with their active TeacherCourseAssignment.
+    - Teachers only see and manage their own codes.
+    - The enrollment code is generated server-side; clients cannot choose it.
+    - The teacher field is set to the requesting teacher automatically.
+    - use_count is read-only (incremented by student enrollment).
+    - max_uses cannot be lowered below use_count.
+    - Expired/deactivated codes remain listed but cannot be used for enrollment.
+    - Deactivation sets is_active=False; codes are never hard-deleted.
+    """
+    serializer_class = SectionEnrollmentCodeSerializer
+    permission_classes = [IsAdminOrTeacherRole]
+    owner_lookup = 'teacher'
+    queryset = SectionEnrollmentCode.objects.all()
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        # Filter to only active/inactive codes (no hard delete)
+        return qs.select_related('course').order_by('-created_at')
+
+    def perform_create(self, serializer):
+        # Teacher is always the requesting user; never trust client input.
+        # Verify the teacher has an active assignment for the course.
+        course = serializer.validated_data['course']
+        user = self.request.user
+
+        if not is_admin(user):
+            # Check for active TeacherCourseAssignment
+            from .models import TeacherCourseAssignment
+            if not TeacherCourseAssignment.objects.filter(
+                teacher=user, course=course, is_active=True
+            ).exists():
+                raise PermissionDenied('You are not assigned to this course.')
+        serializer.save(teacher=user)
+
+    def perform_update(self, serializer):
+        # code, teacher, use_count are read-only; ignore if sent.
+        serializer.save()
+
+    def destroy(self, request, *args, **kwargs):
+        """Soft delete: deactivate the code instead of hard deleting."""
+        instance = self.get_object()
+        instance.is_active = False
+        instance.save(update_fields=['is_active', 'updated_at'])
+        return Response({'detail': 'Enrollment code deactivated.'}, status=status.HTTP_200_OK)
+
+
+# ------------------------------------------------------------ teacher courses & students
+
+
+class TeacherCourseViewSet(viewsets.ReadOnlyModelViewSet):
+    """Teacher's authorized courses and their enrolled students.
+
+    Authorization is based on TeacherCourseAssignment: a teacher is authorized
+    for a course if they have an active assignment for it.
+    Admins see all courses.
+
+    Endpoints (approved teachers and admins only):
+        GET /api/teacher/courses/                    list my authorized courses
+        GET /api/teacher/courses/<id>/               one course with students
+        GET /api/teacher/courses/<id>/students/      students in this course
+    """
+    serializer_class = CourseWithStudentsSerializer
+    permission_classes = [IsAdminOrTeacherRole]
+
+    def get_queryset(self):
+        user = self.request.user
+        if is_admin(user):
+            return Course.objects.all().select_related().prefetch_related(
+                'enrolled_students__user', 'enrollment_codes'
+            ).order_by('code')
+        # Courses for which this teacher has an active assignment
+        from .models import TeacherCourseAssignment
+        course_ids = TeacherCourseAssignment.objects.filter(
+            teacher=user, is_active=True
+        ).values_list('course_id', flat=True).distinct()
+        return Course.objects.filter(id__in=course_ids).select_related().prefetch_related(
+            'enrolled_students__user', 'enrollment_codes'
+        ).order_by('code')
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context['request'] = self.request
+        return context
+
+    @action(detail=True, methods=['get'], url_path='students')
+    def students(self, request, pk=None):
+        """List students enrolled in this course."""
+        course = self.get_object()
+        students = course.enrolled_students.select_related('user').all()
+        serializer = StudentMinimalSerializer(students, many=True)
+        return Response({
+            'course': CourseMinimalSerializer(course).data,
+            'students': serializer.data,
+            'count': len(serializer.data),
+        })
+
+
+# ------------------------------------------------------------ student section info
+
+
+class IsStudentRole(BasePermission):
+    """Only students (with StudentProfile) may access."""
+    message = 'Student access required.'
+
+    def has_permission(self, request, view):
+        return is_student(request.user)
+
+
+class StudentSectionViewSet(viewsets.ViewSet):
+    """Authenticated student's own section information and classmates.
+
+    Endpoints (students only):
+        GET /api/student/section/                    my section info
+        GET /api/student/section/classmates/         classmates in my course
+    """
+    permission_classes = [IsStudentRole]
+
+    def _get_student_profile(self, request):
+        try:
+            return request.user.student_profile
+        except StudentProfile.DoesNotExist:
+            return None
+
+    def section(self, request):
+        """Return the authenticated student's section information."""
+        profile = self._get_student_profile(request)
+        if not profile:
+            return Response({'detail': 'Student profile not found.'},
+                            status=status.HTTP_404_NOT_FOUND)
+
+        serializer = StudentSectionInfoSerializer(profile, context={'request': request})
+        return Response(serializer.data)
+
+    def classmates(self, request):
+        """Return students in the same course as the authenticated student."""
+        profile = self._get_student_profile(request)
+        if not profile:
+            return Response({'detail': 'Student profile not found.'},
+                            status=status.HTTP_404_NOT_FOUND)
+
+        if not profile.course:
+            return Response({
+                'detail': 'Student is not enrolled in any course.',
+                'course': None,
+                'classmates': [],
+                'count': 0,
+            })
+
+        classmates = StudentProfile.objects.filter(
+            course=profile.course
+        ).select_related('user').exclude(user=request.user)
+
+        serializer = StudentMinimalSerializer(classmates, many=True)
+        return Response({
+            'course': CourseMinimalSerializer(profile.course).data,
+            'classmates': serializer.data,
+            'count': len(serializer.data),
+        })
 
 
 # ------------------------------------------------------------ device endpoints

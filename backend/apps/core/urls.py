@@ -6,10 +6,11 @@ from .views import (CourseViewSet, CourseMeetingViewSet, LessonSessionViewSet, C
                     device_capture_command_complete, device_capture_command_fail,
                     auth_login, auth_logout, auth_me, auth_register_student, auth_register_teacher, student_join_section,
                     notification_list, notification_unread_count, notification_mark_read, notification_mark_all_read,
-                    csrf_token, device_info)
+                    csrf_token, device_info, EnrollmentCodeViewSet, TeacherCourseViewSet, StudentSectionViewSet)
 from .teacher_admin import TeacherViewSet
 from .registration_admin import RegistrationCodeViewSet
 from .teacher_approval_admin import TeacherApprovalViewSet
+from .teacher_course_assignment_admin import TeacherCourseAssignmentViewSet
 
 router = DefaultRouter()
 router.register(r'courses', CourseViewSet)
@@ -20,6 +21,9 @@ router.register(r'pdfs', PdfDocumentViewSet)
 router.register(r'teachers', TeacherViewSet, basename='teacher')
 router.register(r'registration-codes', RegistrationCodeViewSet, basename='registration-code')
 router.register(r'teacher-approvals', TeacherApprovalViewSet, basename='teacher-approval')
+router.register(r'enrollment-codes', EnrollmentCodeViewSet, basename='enrollment-code')
+router.register(r'teacher/courses', TeacherCourseViewSet, basename='teacher-course')
+router.register(r'teacher-course-assignments', TeacherCourseAssignmentViewSet, basename='teacher-course-assignment')
 
 urlpatterns = [
     path('', include(router.urls)),
@@ -39,6 +43,8 @@ urlpatterns = [
     path('auth/register/student/', auth_register_student, name='auth-register-student'),
     path('auth/register/teacher/', auth_register_teacher, name='auth-register-teacher'),
     path('student/join-section/', student_join_section, name='student-join-section'),
+    path('student/section/', StudentSectionViewSet.as_view({'get': 'section'}), name='student-section'),
+    path('student/section/classmates/', StudentSectionViewSet.as_view({'get': 'classmates'}), name='student-classmates'),
     path('notifications/unread-count/', notification_unread_count, name='notification-unread-count'),
     path('notifications/mark-all-read/', notification_mark_all_read, name='notification-mark-all-read'),
     path('notifications/<int:notification_id>/mark-read/', notification_mark_read, name='notification-mark-read'),
